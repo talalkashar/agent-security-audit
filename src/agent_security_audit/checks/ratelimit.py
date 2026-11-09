@@ -88,7 +88,7 @@ def login_rate_limit(ctx):
     source = f"endpoint from {target['source']}"
     statuses, base_status, base_words = [], None, set()
     for i in range(1, attempts + 1):
-        resp = ctx.client.request(method, path, headers=headers, body=body)
+        resp = ctx.client.request(method, path, headers=headers, body=body, backoff=False)  # it wants the 429
         statuses.append(resp.status)
         if i == 1:
             if resp.status in (404, 405):
