@@ -236,6 +236,9 @@ class HeaderChecksTest(unittest.TestCase):
     def test_powered_by(self):
         self.assertEqual(exposure.powered_by(home_with(("X-Powered-By", "Next.js"))).status, "fail")
         self.assertEqual(exposure.powered_by(home_with()).status, "pass")
+        # A proxy's error page does not show the app's own headers.
+        blocked = ctx_for(lambda m, u, h, b: resp(403, [], "blocked"))
+        self.assertEqual(exposure.powered_by(blocked).status, "manual")
 
     def test_isolation(self):
         ok = home_with(("Permissions-Policy", "camera=()"), ("Cross-Origin-Opener-Policy", "same-origin"))
@@ -439,6 +442,13 @@ class SensitiveFilesTest(unittest.TestCase):
     def test_all_404_passes(self):
         self.assertEqual(exposure.sensitive_files(ctx_for(lambda m, u, h, b: resp(404))).status, "pass")
 
+    def test_one_line_or_lowercase_env_fails(self):
+        for env in ("DATABASE_URL=postgres://u:p@h/db\n", "db_password=x\napi_key=y\n", "export api_key = y"):
+            with self.subTest(env=env):
+                ctx = ctx_for(lambda m, u, h, b: resp(200, [("Content-Type", "text/plain")], env)
+                              if u.endswith("/.env") else resp(404))
+                self.assertEqual(exposure.sensitive_files(ctx).status, "fail")
+
 
 class SecurityTxtTest(unittest.TestCase):
     def test_cases(self):
@@ -524,10 +534,35 @@ class SourceMapTest(unittest.TestCase):
     def test_missing_map_passes(self):
         self.assertEqual(exposure.source_maps(self.ctx(404)).status, "pass")
 
-    def test_inline_data_map_not_fetched(self):
+    def test_inline_data_map_fails_without_a_request(self):
+        # An inline map ships inside the script to every visitor.
         ctx = self.ctx(404, "//# sourceMappingURL=data:application/json;base64,e30=")
-        self.assertEqual(exposure.source_maps(ctx).status, "pass")
+        self.assertEqual(exposure.source_maps(ctx).status, "fail")
         self.assertFalse(any("data:" in u for _, u, _ in ctx.client.calls))
+
+    def test_inline_script_labels_are_never_requested(self):
+        # A page's inline scripts have no URL; their label must not become a .map guess (InvalidURL on a real client).
+        ctx = self.ctx(404)
+        ctx.cache["scripts"] = [("home page inline scripts", "var a"), ("/services/x inline scripts", "var b"),
+                                ("/_next/app.js", "var c")]
+        self.assertEqual(exposure.source_maps(ctx).status, "pass")
+        self.assertEqual([u for _, u, _ in ctx.client.calls], ["https://example.test/_next/app.js.map"])
+
+    def test_crawled_page_inline_script_is_not_a_map_url(self):
+        def route(m, u, h, b):
+            if u.endswith("/"):
+                return resp(200, [("Content-Type", "text/html")], '<a href="/services/x">x</a><script src="/a.js"></script>')
+            if u.endswith("/services/x"):
+                return resp(200, [("Content-Type", "text/html")], "<script>var inline=1</script>")
+            return resp(200, [("Content-Type", "application/javascript")], "var a") if u.endswith("/a.js") else resp(404)
+        ctx = ctx_for(route)
+        self.assertEqual(exposure.source_maps(ctx).status, "pass")
+        self.assertFalse(any(" " in u for _, u, _ in ctx.client.calls), ctx.client.calls)
+
+    def test_mostly_unprobed_scripts_are_manual(self):
+        ctx = self.ctx(404)
+        ctx.cache["scripts"] = [(f"/_next/{i}.js", "var a") for i in range(exposure.MAX_MAP_GUESSES * 2 + 2)]
+        self.assertEqual(exposure.source_maps(ctx).status, "manual")
 
     def test_no_scripts_skips(self):
         ctx = ctx_for(lambda m, u, h, b: resp(404))
