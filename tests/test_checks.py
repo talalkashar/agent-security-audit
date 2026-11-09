@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import unittest
 
 from agent_security_audit.checks import Context, browser, dns_email, exposure, ratelimit, supabase, transport
@@ -64,9 +65,20 @@ def fake_jwt(role):
     return ".".join([b64({"alg": "HS256", "typ": "JWT"}), b64({"role": role, "ref": "q" * 20}), "fakesig" + "0" * 20])
 
 
+def fresh_nonces(*headers):
+    """A route that serves headers with a new value for every 'nonce-...' source on each response, as a real site must."""
+    calls = []
+
+    def route(m, u, h, b):
+        calls.append(u)
+        return resp(200, [(k, re.sub(r"'nonce-[^']*'", f"'nonce-n{len(calls)}'", v)) for k, v in headers],
+                    "<html></html>")
+    return route
+
+
 class CspTest(unittest.TestCase):
     def status(self, *headers):
-        return browser.csp(home_with(*headers)).status
+        return browser.csp(ctx_for(fresh_nonces(*headers))).status
 
     def test_parse(self):
         p = browser.parse_csp("default-src 'self'; script-src 'self' 'nonce-a'; script-src *")
@@ -137,6 +149,24 @@ class CspTest(unittest.TestCase):
                                       f"script-src 'nonce-a' 'strict-dynamic' https: http:{tail}")), "pass")
         self.assertEqual(self.status(("Content-Security-Policy", f"script-src 'strict-dynamic' https:{tail}")), "fail")
 
+    def test_script_src_elem_and_attr_are_judged(self):
+        # CSP3 browsers use script-src-elem for <script> and script-src-attr for handlers, not script-src.
+        tail = "; object-src 'none'; base-uri 'none'"
+        for csp in (f"script-src 'self'; script-src-elem 'self' 'unsafe-inline' https:{tail}",
+                    f"script-src 'self'; script-src-elem * 'unsafe-inline'{tail}",
+                    f"script-src 'self'; script-src-attr 'unsafe-inline'{tail}",
+                    f"script-src-elem 'self'{tail}"):  # nothing covers inline handlers
+            with self.subTest(csp=csp):
+                self.assertEqual(self.status(("Content-Security-Policy", csp)), "fail")
+        self.assertEqual(self.status(("Content-Security-Policy", f"script-src-elem 'self'; script-src-attr 'none'{tail}")),
+                         "pass")
+
+    def test_static_nonce_fails(self):
+        csp = "script-src 'nonce-abc' 'strict-dynamic'; object-src 'none'; base-uri 'none'"
+        result = browser.csp(home_with(("Content-Security-Policy", csp)))  # the same nonce on every load
+        self.assertEqual(result.status, "fail")
+        self.assertIn("same on two loads", result.summary)
+
     def test_policies_combine(self):
         # Two enforced policies both apply, so the strict one protects scripts.
         self.assertEqual(self.status(("Content-Security-Policy", "frame-ancestors 'none'"),
@@ -165,6 +195,17 @@ class HeaderChecksTest(unittest.TestCase):
         for headers, want in cases:
             with self.subTest(headers=headers):
                 self.assertEqual(browser.hsts(home_with(*headers)).status, want)
+
+    def test_hsts_duplicate_directives_and_headers(self):
+        # RFC 6797 6.1: a repeated directive makes browsers ignore the header; 8.1: only the first header counts.
+        r = browser.hsts(home_with(("Strict-Transport-Security", "max-age=0; max-age=63072000; includeSubDomains")))
+        self.assertEqual(r.status, "fail")
+        r = browser.hsts(home_with(("Strict-Transport-Security", "max-age=0"),
+                                   ("Strict-Transport-Security", "max-age=63072000; includeSubDomains")))
+        self.assertEqual(r.status, "fail")
+        r = browser.hsts(home_with(("Strict-Transport-Security", "max-age=63072000; includeSubDomains"),
+                                   ("Strict-Transport-Security", "max-age=0")))
+        self.assertEqual(r.status, "warn")
 
     def test_hsts_skips_http(self):
         self.assertEqual(browser.hsts(home_with(target="http://example.test")).status, "skip")
@@ -304,8 +345,19 @@ class CookieTest(unittest.TestCase):
         self.assertEqual(self.status("__Host-session=x; Path=/; Secure; SameSite=Lax"), "fail")
 
     def test_prefix_alone_is_not_a_session(self):
-        self.assertEqual(self.status("__Host-theme=dark; Path=/; Secure; SameSite=Lax"), "pass")
-        self.assertEqual(self.status("__Secure-lang=en; Secure; SameSite=Lax"), "pass")
+        self.assertEqual(self.status("__Host-theme=dark; Path=/; Secure; SameSite=Lax"), "manual")
+        self.assertEqual(self.status("__Secure-lang=en; Secure; SameSite=Lax"), "manual")
+
+    def test_no_session_cookie_seen_is_manual(self):
+        # Safe theme or consent cookies say nothing about the session cookie set at login.
+        r = browser.cookies(home_with(("Set-Cookie", "theme=dark; Secure; SameSite=Lax"),
+                                      ("Set-Cookie", "consent=1; Secure; HttpOnly; SameSite=Lax")))
+        self.assertEqual(r.status, "manual")
+        self.assertIn("No cookie that looks like a session cookie", r.summary)
+        r = browser.cookies(home_with(("Set-Cookie", "theme=dark; Secure; SameSite=Lax"),
+                                      ("Set-Cookie", "sid=1; Secure; HttpOnly; SameSite=Lax")))
+        self.assertEqual(r.status, "pass")
+        self.assertIn("1 session-looking cookie", r.summary)
 
     def test_supabase_cookie_without_httponly_warns(self):
         self.assertEqual(self.status("sb-abc-auth-token=x; Secure; SameSite=Lax"), "warn")
@@ -337,12 +389,30 @@ class CorsTest(unittest.TestCase):
     def test_reflection_without_credentials_warns(self):
         self.assertEqual(self.run_cors(True, False).status, "warn")
 
-    def test_no_reflection_passes(self):
-        self.assertEqual(self.run_cors(False, False).status, "pass")
+    def test_no_reflection_on_home_only_is_manual(self):
+        r = self.run_cors(False, False)
+        self.assertEqual(r.status, "manual")
+        self.assertIn("Only the home page was probed", r.summary)
 
     def test_wildcard_is_not_reflection(self):
-        ctx = ctx_for(lambda m, u, h, b: resp(200, [("Access-Control-Allow-Origin", "*")]))
+        ctx = ctx_for(lambda m, u, h, b: resp(200, [("Access-Control-Allow-Origin", "*")]), rate_limit_path="/api/x")
         self.assertEqual(browser.cors(ctx).status, "pass")
+
+    def test_api_routes_are_probed(self):
+        # The home page sends no CORS headers; the API route linked from it reflects any origin with credentials.
+        def route(m, u, h, b):
+            if u.endswith("/api/me") and "Origin" in h:
+                return resp(200, [("Access-Control-Allow-Origin", h["Origin"]),
+                                  ("Access-Control-Allow-Credentials", "true")])
+            return resp(200, [("Content-Type", "text/html")], '<a href="/api/me">me</a>')
+        r = browser.cors(ctx_for(route))
+        self.assertEqual(r.status, "fail")
+        self.assertIn("/api/me", r.summary)
+
+    def test_no_reflection_on_api_route_passes(self):
+        r = browser.cors(ctx_for(lambda m, u, h, b: resp(200), rate_limit_path="/api/auth/login"))
+        self.assertEqual(r.status, "pass")
+        self.assertIn("2 URLs probed", r.summary)
 
 
 class SensitiveFilesTest(unittest.TestCase):
