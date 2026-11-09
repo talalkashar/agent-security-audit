@@ -12,6 +12,7 @@ a symlink. A home config may follow a symlink only when the real file stays insi
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -30,6 +31,10 @@ from . import __version__
 
 NAME = "agent-security-audit"
 REPO = "https://github.com/talalkashar/agent-security-audit"
+# The PyPI release this code belongs to. Configs that run through uvx pin it, so an agent never runs a newer build
+# than the one the user installed and reviewed.
+PINNED = f"{NAME}=={__version__}"
+UVX_ARGS = ["--from", PINNED, "asa-mcp"]
 AGENTS = ("claude-code", "claude-desktop", "cursor", "vscode", "windsurf", "codex", "gemini", "antigravity")
 INLINE_SERVERS = re.compile(r"^\s*mcp_servers\s*=", re.MULTILINE)
 
@@ -54,22 +59,48 @@ _PROJECT_CONFIGS = (".mcp.json", ".vscode/mcp.json", ".cursor/mcp.json")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-def uvx_source():
-    """This release's tag in the repository. A config that runs `uvx --from` the bare repository would fetch whatever
-    the default branch holds each time uv refreshes, so it is pinned to the version that wrote it."""
-    return f"git+{REPO}@v{__version__}"
-
-
 def server_command(uvx=False):
-    """The command and args the agent runs: the installed asa-mcp by absolute path, else uvx from this release's tag."""
-    if not uvx:
-        found = shutil.which("asa-mcp")
-        if not found:
-            beside = Path(sys.argv[0]).resolve().parent / ("asa-mcp.exe" if os.name == "nt" else "asa-mcp")
-            found = str(beside) if beside.is_file() else None
-        if found and not _ephemeral(found):
-            return found, []
-    return "uvx", ["--from", uvx_source(), "asa-mcp"]
+    """The command and args the agent runs (see `server_choice`)."""
+    command, args, _ = server_choice(uvx)
+    return command, args
+
+
+def server_choice(uvx=False):
+    """(command, args, reason). A stable installed asa-mcp (pipx, uv tool, a system or user install) is written by
+    the path it has on PATH. An asa-mcp inside a throwaway environment (a uvx cache, a temp folder, a project
+    virtualenv) is not, because the agent's config would break when that folder goes away; the pinned
+    `uvx --from agent-security-audit==<version> asa-mcp` is written instead."""
+    if uvx:
+        return "uvx", list(UVX_ARGS), f"--uvx was given: uvx runs the pinned PyPI release {PINNED}"
+    found = shutil.which("asa-mcp")
+    if not found:
+        beside = Path(sys.argv[0]).resolve().parent / ("asa-mcp.exe" if os.name == "nt" else "asa-mcp")
+        found = str(beside) if beside.is_file() else None
+    if not found:
+        return "uvx", list(UVX_ARGS), f"no asa-mcp on PATH, so uvx runs the pinned PyPI release {PINNED}"
+    if _ephemeral(found):
+        return "uvx", list(UVX_ARGS), (f"the asa-mcp found ({found}) is in a temporary environment that may "
+                                       f"vanish, so uvx runs the pinned PyPI release {PINNED} instead")
+    venv = _virtualenv(found)
+    if venv is not None:
+        return "uvx", list(UVX_ARGS), (f"the asa-mcp found ({found}) is inside the virtual environment {venv}, "
+                                       f"which may be deleted, so uvx runs the pinned PyPI release {PINNED} instead "
+                                       "(install the CLI with `pipx install agent-security-audit` or "
+                                       "`uv tool install agent-security-audit` to use a stable asa-mcp)")
+    return found, [], f"the installed asa-mcp at {found}, outside any temporary or project environment"
+
+
+def _virtualenv(path):
+    """The project virtualenv folder an asa-mcp lives in, or None. pipx and `uv tool` environments count as stable:
+    they are managed installs that survive upgrades, and their PATH entry (~/.local/bin) is outside the venv."""
+    entry = Path(os.path.abspath(path))
+    root = entry.parent.parent  # <venv>/bin/asa-mcp or <venv>\Scripts\asa-mcp.exe
+    if not (root / "pyvenv.cfg").is_file():
+        return None
+    parts = [p.lower() for p in root.parts]
+    pairs = set(itertools.pairwise(parts))
+    managed = ("pipx", "venvs") in pairs or ("uv", "tools") in pairs
+    return None if managed else root
 
 
 def _ephemeral(path):
@@ -77,11 +108,7 @@ def _ephemeral(path):
     real = Path(path).resolve()
     if any(part.startswith("archive-v") for part in real.parts):  # uv's cached tool environments
         return True
-    # gettempdir() is a per-user folder on macOS, so /tmp and /var/tmp are named as well.
-    temps = {Path(tempfile.gettempdir()).resolve()}
-    if os.name != "nt":
-        temps |= {Path("/tmp").resolve(), Path("/var/tmp").resolve()}
-    return any(t in real.parents for t in temps)
+    return Path(tempfile.gettempdir()).resolve() in real.parents
 
 
 def _appdata(home):
@@ -141,8 +168,6 @@ def _read(path):
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except UnicodeDecodeError as exc:  # never rewrite a file this cannot read faithfully
-        raise InstallError(f"{path} is not UTF-8 text; it was left as is") from exc
     except OSError as exc:
         raise InstallError(f"cannot read {path}: {exc.strerror or exc}") from exc
 
@@ -370,9 +395,10 @@ def _replace_config(parent, name, text):
                     fd = os.open(backup, flags, 0o600, dir_fd=parent)
                 except FileExistsError as exc:
                     raise InstallError(f"refusing to replace existing backup {backup}") from exc
-                with os.fdopen(fd, "wb") as saved:  # stays 0600: a config can hold tokens in its env entries
+                with os.fdopen(fd, "wb") as saved:
                     backup_owned = os.fstat(saved.fileno())
                     shutil.copyfileobj(original, saved)
+                    os.fchmod(saved.fileno(), mode)
         # Unpredictable, exclusive names in the anchored directory. No user temp name is removed.
         for _ in range(16):
             tmp = f".{name}.{secrets.token_hex(12)}"
@@ -437,6 +463,8 @@ def run(agent, yes=False, uvx=False, home=None, cwd=None, out=None):
     pending = any(c.action in ("create", "update") for c in changes)
     if yes and pending:
         apply(changes)
+    command, args, reason = server_choice(uvx)
+    print(f"Server command: {' '.join([command, *args])}\n    ({reason})", file=out)
     print(describe(changes, wrote=yes), file=out)
     if pending and not yes:
         print(f"Dry run: nothing was written. Run `asa install {agent} --yes` to write it "
@@ -445,7 +473,6 @@ def run(agent, yes=False, uvx=False, home=None, cwd=None, out=None):
         print(f"Done. Restart {agent} so it loads the server.", file=out)
     else:
         print("Nothing to change.", file=out)
-    command, _ = server_command(uvx)
     if command == "uvx" and not shutil.which("uvx"):
         print("Note: the server runs through uvx, which is not on PATH; install uv (https://docs.astral.sh/uv/).",
               file=out)
