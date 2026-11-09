@@ -61,13 +61,19 @@ jobs:
           asa list >/dev/null
           asa-mcp </dev/null
 
-  package:
-    # The test job installs editable from the source tree, which hides files left out of the wheel. This job checks
-    # the artifact users install: build it, check its metadata, install the wheel alone into a clean venv and run it
-    # from outside the source tree.
-    name: Package (build, twine check, run the installed wheel)
-    runs-on: ubuntu-latest
+  wheel:
+    name: Wheel (${{ matrix.os }})
+    # Builds the sdist and wheel, checks them, installs the wheel into a clean venv (not editable) and runs the
+    # entry points and a local lab scan from outside the source tree, so missing package data shows up here.
     timeout-minutes: 15
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,21 +83,22 @@ jobs:
           python-version: "3.13"
       - name: Version files agree
         run: python scripts/release_version.py
-      - name: Build the sdist and wheel with the pinned backend
+      # The build backend comes from the hash-pinned file too (--no-isolation), not a fresh unpinned setuptools.
+      - run: python -m pip install --require-hashes -r .github/requirements/build.txt
+      - run: python -m build --no-isolation
+      - run: python -m twine check --strict dist/*
+      - name: Install the wheel into a clean venv
         run: |
-          python -m pip install --require-hashes -r .github/requirements/build.txt
-          python -m build --no-isolation
-          python -m twine check --strict dist/*
-      - name: Install the wheel into a clean venv (no index, so nothing else can come in)
+          python -m venv "$RUNNER_TEMP/wheel-env"
+          if [ -d "$RUNNER_TEMP/wheel-env/Scripts" ]; then bin="$RUNNER_TEMP/wheel-env/Scripts"; else bin="$RUNNER_TEMP/wheel-env/bin"; fi
+          # No index: the wheel alone must install (it has no dependencies) and nothing else can come in.
+          "$bin/python" -m pip install --no-index --no-deps dist/*.whl
+          echo "WHEEL_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Smoke test the installed wheel (asa --version, asa lab scans)
+        run: python scripts/smoke_wheel.py "$WHEEL_BIN"
+      - name: Lab end-to-end and catalog tests against the installed wheel, outside the source tree
         run: |
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install --no-index --no-deps dist/*.whl
-      - name: Run the installed package from outside the source tree
-        working-directory: ${{ runner.temp }}
-        run: |
-          "$RUNNER_TEMP/venv/bin/asa" --version
-          "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_installed.py"
-          mkdir wheel-tests
-          cp -R "$GITHUB_WORKSPACE/tests" wheel-tests/
-          cd wheel-tests
-          "$RUNNER_TEMP/venv/bin/python" -m unittest tests.test_lab_e2e tests.test_catalog
+          mkdir "$RUNNER_TEMP/wheel-tests"
+          cp -R tests "$RUNNER_TEMP/wheel-tests/"
+          cd "$RUNNER_TEMP/wheel-tests"
+          "$WHEEL_BIN/python" -m unittest tests.test_lab_e2e tests.test_catalog

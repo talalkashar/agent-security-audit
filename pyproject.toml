@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-security-audit"
-dynamic = ["version"]  # read from agent_security_audit.__version__ (the one place to change it)
+version = "0.2.0"
 description = "Security checks a coding agent builds in and then proves on the running site."
 readme = "README.md"
 license = "MIT"
@@ -18,7 +18,9 @@ classifiers = [
   "Environment :: Console",
   "Intended Audience :: Developers",
   "Intended Audience :: Information Technology",
-  "Operating System :: OS Independent",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.11",
@@ -32,18 +34,15 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/talalkashar/agent-security-audit"
-Documentation = "https://github.com/talalkashar/agent-security-audit/tree/main/docs"
-Issues = "https://github.com/talalkashar/agent-security-audit/issues"
+Documentation = "https://github.com/talalkashar/agent-security-audit#readme"
 Changelog = "https://github.com/talalkashar/agent-security-audit/blob/main/CHANGELOG.md"
+Issues = "https://github.com/talalkashar/agent-security-audit/issues"
 Security = "https://github.com/talalkashar/agent-security-audit/security/policy"
 
 [project.scripts]
 asa = "agent_security_audit.cli:main"
 agent-security-audit = "agent_security_audit.cli:main"
 asa-mcp = "agent_security_audit.mcp_server:main"
-
-[tool.setuptools.dynamic]
-version = { attr = "agent_security_audit.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

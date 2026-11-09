@@ -1,7 +1,7 @@
 """Check that every file that states the release version agrees, and (for a release) that the tag matches.
 
-The version lives in src/agent_security_audit/__init__.py; pyproject.toml reads it from there. The Claude plugin
-manifest and CITATION.cff cannot read it, so they repeat it and this script holds them to it.
+The version is written in four files: pyproject.toml, src/agent_security_audit/__init__.py, the Claude plugin manifest
+and CITATION.cff. The release workflow runs this before publishing, so a tag can never ship with a stale file.
 
     python3 scripts/release_version.py           # print the version, exit 1 if the files disagree
     python3 scripts/release_version.py v0.2.0    # also exit 1 unless the tag is "v" + that version
@@ -40,7 +40,8 @@ def _pyproject_version(root):
 
 
 def _citation_version(root):
-    match = re.search(r"^version:\s*[\"']?([^\"'\s]+)", (root / "CITATION.cff").read_text(encoding="utf-8"), re.M)
+    text = (root / "CITATION.cff").read_text(encoding="utf-8")
+    match = re.search(r"(?m)^version:\s*[\"']?([^\"'\s]+)", text)
     return match.group(1) if match else None
 
 
