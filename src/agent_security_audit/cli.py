@@ -17,7 +17,7 @@ from .scope import ScopeError, check_dns_resolver, is_local_host
 
 FAIL_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 COMMANDS = ("list", "show", "rules", "lab", "scan", "code", "diff", "install")
-FORMATS = ("md", "json", "sarif", "html")
+FORMATS = ("md", "json", "sarif", "html", "junit", "jsonl")
 MAX_TIME = 300.0
 EXIT_NOT_RUN = 3
 FAIL_ON_ERROR = ("all", "any", "none")
@@ -41,10 +41,13 @@ FAIL_ON_ERROR_HELP = ("when an error (a check that could not run) makes the run 
                       "check that tried to run errored, or a check named with --check errored; 'any' on any error; "
                       "'none' never. A failed check (exit 1) takes precedence. With --fail-on none the default is "
                       "'none', so --fail-on none still always exits 0")
-EXTENSIONS = {".md": "md", ".json": "json", ".sarif": "sarif", ".html": "html", ".htm": "html"}
+EXTENSIONS = {".md": "md", ".json": "json", ".sarif": "sarif", ".html": "html", ".htm": "html", ".xml": "junit",
+              ".jsonl": "jsonl"}
 SCAN_EPILOG = """output:
-  --out FILE        write the full report to FILE; the format comes from --format, else from the
-                    extension (.md .json .sarif .html), else Markdown
+  --out FILE        write the full report to FILE. Repeat it to write several formats from one run.
+                    The format comes from the extension (.md .json .sarif .html, .xml = JUnit,
+                    .jsonl = JSON Lines); --format overrides it when there is only one --out.
+                    An unknown extension exits 2 before any request is sent.
   no --out          a terminal gets a short summary (counts and what to fix first); a pipe or file
                     gets the full Markdown report. --format always prints that full format.
   progress          one updating line on stderr while a terminal is attached; --quiet turns it off
@@ -214,8 +217,9 @@ def build_parser():
     sc.add_argument("--check", action="append", help="only these check ids (repeat or comma-separate)")
     sc.add_argument("--area", action="append")
     sc.add_argument("--stack", action="append", help=f"only checks for these stacks: {', '.join(catalog.STACKS)}")
-    sc.add_argument("--format", choices=FORMATS, help="md, json, sarif or html (see output below)")
-    sc.add_argument("--out", help="write the report here instead of stdout")
+    sc.add_argument("--format", choices=FORMATS, help="md, json, sarif, html, junit or jsonl (see output below)")
+    sc.add_argument("--out", action="append", help="write the report here instead of stdout; repeat for several "
+                    "formats from one run (see output below)")
     sc.add_argument("-q", "--quiet", action="store_true", help="no progress line on stderr")
     sc.add_argument("--auto-only", action="store_true", help="only the scanner checks; leave out code and logged-in checks")
     sc.add_argument("--fail-on", choices=("critical", "high", "medium", "low", "none"), default="high",
@@ -257,8 +261,9 @@ def build_parser():
     co.add_argument("path", nargs="?", default=".", help="project folder (default: the current folder)")
     co.add_argument("--check", action="append", help="only these check ids (repeat or comma-separate)")
     co.add_argument("--area", action="append")
-    co.add_argument("--format", choices=FORMATS, help="md, json, sarif or html (default as for scan)")
-    co.add_argument("--out", help="write the report here instead of stdout")
+    co.add_argument("--format", choices=FORMATS, help="md, json, sarif, html, junit or jsonl (default as for scan)")
+    co.add_argument("--out", action="append", help="write the report here instead of stdout; repeatable, the format "
+                    "comes from each extension (as for scan)")
     co.add_argument("-q", "--quiet", action="store_true", help="no progress output on stderr (as for scan)")
     co.add_argument("--fail-on", choices=("critical", "high", "medium", "low", "none"), default="high",
                     help="exit 1 when a failed check is at least this severe (default: high)")
@@ -302,9 +307,26 @@ def _is_tty(stream):
 def _output_format(args):
     if args.format:
         return args.format
-    if args.out:
-        return EXTENSIONS.get(os.path.splitext(args.out)[1].lower(), "md")
     return "summary" if _is_tty(sys.stdout) else "md"
+
+
+def _out_plan(args):
+    """[(path, format)] for the --out files. Raises ValueError (exit 2) on an unknown extension or on --format with
+    several --out; _main calls it before the scan, so a typo costs no requests."""
+    outs = args.out or []
+    if args.format and len(outs) > 1:
+        raise ValueError("--format applies to a single --out; with several, each file's format comes from its "
+                         "extension (.md .json .sarif .html .xml .jsonl)")
+    if args.format:
+        return [(path, args.format) for path in outs]
+    plan = []
+    for path in outs:
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in EXTENSIONS:
+            raise ValueError(f"--out {path}: unknown extension {ext or '(none)'}; use .md .json .sarif .html, "
+                             ".xml (JUnit) or .jsonl (JSON Lines), or give --format")
+        plan.append((path, EXTENSIONS[ext]))
+    return plan
 
 
 def _progress(done, total, check_id, status):
@@ -359,6 +381,7 @@ def _main(argv=None):
             except install.InstallError as exc:
                 _say(exc)
                 return 2
+        _out_plan(args)  # bad --out or --format exits 2 here, before any request
         if args.cmd == "code":
             hosts, started = set(), runner.utc_now()
             target, results = runner.audit_code(args.path, osv=not args.no_osv, timeout=args.timeout,
@@ -456,30 +479,40 @@ def exit_code(args, results):
     return 0
 
 
+RENDER = {"md": report.to_markdown, "json": report.to_json, "sarif": report.to_sarif, "html": report.to_html,
+          "junit": report.to_junit, "jsonl": report.to_jsonl}
+
+
 def _emit(args, target, results, scope=None):
+    outputs = _out_plan(args)
     fmt = _output_format(args)
-    if fmt == "summary":
+    if outputs:
+        text = None
+    elif fmt == "summary":
         # Quoted, so a folder with spaces or shell characters gives a command that can be pasted as is.
         again = f"asa {'code' if getattr(args, 'cmd', '') == 'code' else 'scan'} {shlex.quote(target)}"
         hint = f"Full report with evidence: {again} --out asa-report.html"
         text = report.summary_text(target, results, hint, width=_width(),
                                    next_step=_next_step(args, target, results))
     else:
-        render = {"md": report.to_markdown, "json": report.to_json, "sarif": report.to_sarif,
-                  "html": report.to_html}[fmt]
-        text = render(target, results, scope=scope)
-    if args.out:
+        text = RENDER[fmt](target, results, scope=scope)
+    # Every file comes from the same results and scope. One failed write does not stop the others; it makes exit 2.
+    write_failed = False
+    for path, out_fmt in outputs:
         try:
-            os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-            with open(args.out, "w", encoding="utf-8") as fh:
-                fh.write(text)
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(RENDER[out_fmt](target, results, scope=scope))
         except OSError as exc:
-            _say(f"could not write {args.out}: {exc.strerror or exc}")
-            return 2
+            _say(f"could not write {path}: {exc.strerror or exc}")
+            write_failed = True
+            continue
         c = report.counts(results)
-        print(f"asa: wrote {args.out} ({c['fail']} fail, {c['warn']} warn, {c['error']} error, {c['pass']} pass)",
+        print(f"asa: wrote {path} ({c['fail']} fail, {c['warn']} warn, {c['error']} error, {c['pass']} pass)",
               file=sys.stderr)
-    else:
+    if write_failed:
+        return 2
+    if text is not None:
         print(text, end="")
     code = exit_code(args, results)
     if code == EXIT_NOT_RUN:

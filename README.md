@@ -316,9 +316,12 @@ asa scan <url> --out asa-report.html            # one self-contained HTML page (
 asa scan <url> --format md                      # Markdown report for people
 asa scan <url> --format json --out asa.json     # JSON for tools and agents
 asa scan <url> --format sarif --out asa.sarif   # SARIF 2.1.0 for GitHub code scanning
+asa scan <url> --out asa.xml                    # JUnit XML for Jenkins, GitLab and Azure DevOps test screens
+asa scan <url> --out asa.jsonl                  # JSON Lines, one event per finding, for Splunk, Elastic or Sentinel
+asa scan <url> --out asa.sarif --out asa.html --out asa.xml   # several files from one scan
 ```
 
-With `--out`, the format comes from `--format`, else from the file extension (`.md`, `.json`, `.sarif`, `.html`), else Markdown. The Markdown and HTML reports open with "Fix these first" (up to 10 failed checks, most severe first, each with its fix) and a coverage table by OSI layer, then every result with its evidence. JSON adds the same as `fix_first` and `osi_layers`. The progress line goes to stderr only when it is a terminal; `--quiet` turns it off.
+`--out` can be repeated: every file is written from the same scan, and each file's format comes from its extension (`.md`, `.json`, `.sarif`, `.html`, `.xml` for JUnit, `.jsonl` for JSON Lines). `--format` overrides the extension when there is a single `--out`. An unknown extension, or `--format` with several `--out`, exits 2 before any request is sent. If one file cannot be written, the others are still written and the exit code is 2. In JUnit only a `pass` is a passing test: `fail` and `warn` are failures, `error` is an error, `manual` and `skip` are skipped. The exit code, not the test screen, is the gate (see [docs/CI.md](docs/CI.md#junit-and-json-lines)). The Markdown and HTML reports open with "Fix these first" (up to 10 failed checks, most severe first, each with its fix) and a coverage table by OSI layer, then every result with its evidence. JSON adds the same as `fix_first` and `osi_layers`. The progress line goes to stderr only when it is a terminal; `--quiet` turns it off.
 
 Passive checks run on any URL you give. Scan only sites you own or are allowed to test. Active probes on a non-local host run only with `--authorized`; otherwise they come back as `skip` with the reason.
 
