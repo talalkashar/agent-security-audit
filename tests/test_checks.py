@@ -776,6 +776,23 @@ class DnsTest(unittest.TestCase):
             with self.subTest(records=records):
                 self.assertEqual(dns_email.dmarc(self.ctx({"_dmarc.example.com": records})).status, want)
 
+    def test_two_dmarc_records_fail(self):
+        # RFC 7489 6.6.3: with more than one record, receivers discard them all.
+        two = {"_dmarc.example.com": ['"v=DMARC1; p=reject; rua=mailto:d@example.com"', '"v=DMARC1; p=none"']}
+        r = dns_email.dmarc(self.ctx(two))
+        self.assertEqual(r.status, "fail")
+        self.assertIn("2 DMARC records", r.summary)
+
+    def test_servfail_is_not_a_missing_record(self):
+        # A failed lookup says nothing about whether the record exists.
+        def route(m, u, h, b):
+            return resp(200, [("Content-Type", "application/dns-json")], json.dumps({"Status": 2}))
+        for check in (dns_email.spf, dns_email.dmarc):
+            with self.subTest(check=check.__name__), self.assertRaises(OSError):
+                check(ctx_for(route, "https://www.example.com"))
+        nx = ctx_for(lambda m, u, h, b: resp(200, [], json.dumps({"Status": 3})), "https://www.example.com")
+        self.assertEqual(dns_email.dmarc(nx).status, "fail")
+
     def test_dmarc_inherits_from_organizational_domain(self):
         org = {"_dmarc.example.com": ['"v=DMARC1; p=reject; sp=reject; rua=mailto:d@example.com"']}
         r = dns_email.dmarc(self.ctx(org, target="https://app.example.com"))

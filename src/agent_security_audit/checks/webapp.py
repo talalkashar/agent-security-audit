@@ -9,6 +9,7 @@ import html
 import json
 import re
 import secrets
+from datetime import date
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from ..crawl import crawl, is_html
@@ -75,6 +76,11 @@ NO_SRI_HOSTS = ("js.stripe.com", "www.googletagmanager.com", "www.google-analyti
                 "va.vercel-scripts.com", "static.cloudflareinsights.com", "plausible.io", "js.hs-scripts.com")
 
 
+# SRI metadata browsers enforce: sha256/384/512 then a base64 digest. Tokens that do not parse are ignored, and an
+# attribute with none left loads the file unchecked.
+SRI_TOKEN = re.compile(r"(?i)^sha(?:256|384|512)-[A-Za-z0-9+/_-]+={0,2}(?:\?\S*)?$")
+
+
 @auto("BROWSER-21")
 def subresource_integrity(ctx):
     site = crawl(ctx)
@@ -85,8 +91,10 @@ def subresource_integrity(ctx):
         seen.add(r.url)
         host = (urlsplit(r.url).hostname or "").lower()
         label = f"{_where(ctx, r.url)} ({r.kind}, first seen on {_path(r.page)})"
-        if r.integrity:
+        if any(SRI_TOKEN.match(t) for t in (r.integrity or "").split()):
             ok.append(label + ": integrity set")
+        elif r.integrity:
+            missing.append(label + ": integrity attribute has no valid sha256/384/512 hash, so browsers ignore it")
         elif host in NO_SRI_HOSTS:
             exempt.append(label + ": versionless vendor loader, SRI not possible; restrict it with CSP")
         else:
@@ -140,6 +148,9 @@ def _v(text):
 
 
 # key -> (name, is_affected(version), why). Keep this list small and exact; each entry cites its advisory.
+# LIBRARIES_DATE is when the advisories were last checked; later advisories can make a listed version unsafe.
+LIBRARIES_DATE = "2026-11-07"
+LIBRARIES_MAX_AGE_DAYS = 180
 LIBRARIES = {
     "jquery": ("jQuery", lambda v: v < (3, 5, 0),
                "XSS when passing HTML to DOM methods (CVE-2020-11022, CVE-2020-11023); fixed in 3.5.0"),
@@ -191,6 +202,10 @@ def find_libraries(label, text=None, url=None):
     return hits
 
 
+def _today():
+    return date.today()
+
+
 @auto("BROWSER-23")
 def vulnerable_libraries(ctx):
     site = crawl(ctx)
@@ -228,6 +243,10 @@ def vulnerable_libraries(ctx):
     if eol:
         return warned("BROWSER-23", "An end-of-life client library is served to visitors; it gets no security "
                       "fixes. Plan the migration.", ev)
+    if ok and (_today() - date.fromisoformat(LIBRARIES_DATE)).days > LIBRARIES_MAX_AGE_DAYS:
+        return Result("BROWSER-23", "manual", f"Advisory list stale: listed libraries were found, but the list was "
+                      f"last checked {LIBRARIES_DATE}, so a newer advisory may cover these versions. Update asa or run "
+                      "npm audit.", ev)
     return passed("BROWSER-23", f"No listed library at a vulnerable version in {count(len(texts), 'script')} and the "
                   f"script URLs of {count(len(site.pages), 'crawled page')}.", ev)
 
