@@ -1,4 +1,4 @@
-"""Command line: asa list | show | rules | lab | scan | code | install, and `asa <url>` as a shortcut for `asa scan <url>`."""
+"""Command line: asa list | show | rules | lab | scan | code | diff | install, and `asa <url>` as a shortcut for `asa scan <url>`."""
 
 from __future__ import annotations
 
@@ -10,13 +10,13 @@ import shutil
 import sys
 from urllib.parse import urlsplit
 
-from . import __version__, catalog, code_audit, install, report, runner
+from . import __version__, catalog, code_audit, diff, install, report, runner
 from .checks.dns_email import DEFAULT_RESOLVER
 from .checks.ratelimit import ALLOWED_METHODS as ALLOWED_RATE_LIMIT_METHODS
 from .scope import ScopeError, check_dns_resolver, is_local_host
 
 FAIL_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-COMMANDS = ("list", "show", "rules", "lab", "scan", "code", "install")
+COMMANDS = ("list", "show", "rules", "lab", "scan", "code", "diff", "install")
 FORMATS = ("md", "json", "sarif", "html")
 MAX_TIME = 300.0
 EXIT_NOT_RUN = 3
@@ -28,6 +28,7 @@ MAIN_EPILOG = """examples:
   asa scan http://localhost:3000 --code .    scan and read the project's source in one run
   asa code .                                 audit the source only (nothing is executed)
   asa show AUTH-01                           one check in full: risk, build rule, proof steps
+  asa diff old.json new.json                 what was fixed, is new, regressed or is not proven between two runs
 
 exit codes (scan and code):
   0  nothing at or above --fail-on failed
@@ -58,6 +59,12 @@ exit codes:
   (--fail-on-error; default: every check that tried errored, or a check named with --check errored)
 
 `asa <url> ...` is the same as `asa scan <url> ...`."""
+
+DIFF_EPILOG = """buckets: REGRESSED (pass -> fail/warn), NEW, STILL OPEN, NOT PROVEN (fail/warn -> error, manual,
+skip or missing; never counted as fixed), FIXED (fail/warn -> pass only), NOT COMPARED (ran in one run only).
+
+exit codes:
+  0 ok · 1 a NEW or REGRESSED fail at or above --fail-on-new · 2 bad input or different targets"""
 
 
 def scan_flags(*, authorized, allow_supabase, auto_only, no_dns, dns_resolver, no_ports, rate_limit_path,
@@ -260,6 +267,19 @@ def build_parser():
                     help="skip the dependency vulnerability lookup (the only network call, to api.osv.dev)")
     co.add_argument("--timeout", type=float, default=20.0, help="seconds to wait for OSV")
 
+    df = sub.add_parser("diff", help="compare two JSON reports of the same target: fixed, new, regressed, not proven",
+                        description="Compare two `--format json` reports of the same target. FIXED needs an observed "
+                        "pass; a finding that is now error, manual, skip or missing is NOT PROVEN, never fixed.",
+                        epilog=DIFF_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    df.add_argument("old", help="the earlier report (JSON)")
+    df.add_argument("new", help="the later report (JSON)")
+    df.add_argument("--format", choices=("text", "md", "json"), default="text", help="text (default), md or json")
+    df.add_argument("--out", help="write the diff here instead of stdout")
+    df.add_argument("--fail-on-new", choices=("critical", "high", "medium", "low", "none"), default="high",
+                    help="exit 1 when a NEW or REGRESSED fail is at least this severe (default: high)")
+    df.add_argument("--allow-different-target", action="store_true",
+                    help="compare reports whose targets differ (refused by default)")
+
     ins = sub.add_parser("install", help="add the MCP server (and the skill, where supported) to an agent's config",
                          description="Adds the asa-mcp server to one agent's MCP config, plus the skill for "
                          "claude-code and codex. claude-code and vscode write to the current folder (.mcp.json, "
@@ -330,6 +350,9 @@ def _main(argv=None):
             return 0
         if args.cmd == "lab":
             return run_lab(args.mode, args.port)
+        if args.cmd == "diff":
+            return diff.run(args.old, args.new, fmt=args.format, out=args.out, fail_on_new=args.fail_on_new,
+                            allow_different_target=args.allow_different_target, say=_say)
         if args.cmd == "install":
             try:
                 return install.run(args.agent, yes=args.yes, uvx=args.uvx)

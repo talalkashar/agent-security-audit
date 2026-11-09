@@ -63,6 +63,20 @@ Runs only when the maintainer publishes a GitHub release. PyPI's trusted publish
 
 How to verify the published files is in [TRUST.md](TRUST.md#release-provenance).
 
+## Gating a pull request on new findings
+
+A project with a backlog can fail a pull request only on what it adds. Audit the base branch and the pull request in the same folder (so both reports name the same project path), then compare them. With `actions/checkout` set to `fetch-depth: 0`:
+
+```sh
+asa code . --format json --out "$RUNNER_TEMP/head.json" --fail-on none
+git checkout --quiet "origin/$GITHUB_BASE_REF"
+asa code . --format json --out "$RUNNER_TEMP/base.json" --fail-on none
+git checkout --quiet -
+asa diff "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/head.json" --format md --out asa-diff.md
+```
+
+The last step exits 1 when the pull request adds a new or regressed fail at `high` or above (`--fail-on-new` changes the level), and `asa-diff.md` is ready to post as a comment. Write the reports outside the project folder, as here, so the second audit does not read the first report. A finding that moved keeps its id; a renamed file shows as fixed plus new. See [Comparing two runs](../README.md#comparing-two-runs).
+
 ## Changing a workflow
 
 1. Pin any new action to a commit SHA. For annotated tags, take the `^{}` line: `git ls-remote https://github.com/<owner>/<repo> 'refs/tags/<tag>^{}'`. Put the tag in a comment.

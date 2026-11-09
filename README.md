@@ -357,6 +357,25 @@ jobs:
 
 Pin the actions to commit SHAs in your own workflow, as this repository does. Checks that only make sense on the deployed site (HTTPS redirect, certificate, HSTS) are reported as not applicable on localhost. Scan your preview or production URL with `--authorized` to cover them.
 
+## Comparing two runs
+
+`asa diff` compares two JSON reports of the same target, for a retest after a fix or a pull request gate on a project that already has a backlog:
+
+```sh
+asa scan https://example.com --format json --out before.json
+asa scan https://example.com --format json --out after.json
+asa diff before.json after.json                       # text; --format md or json, --out FILE
+asa diff before.json after.json --fail-on-new medium  # exit 1 on a new or regressed fail at medium or above
+```
+
+Each finding lands in one bucket: REGRESSED (passed before, fails or warns now; printed first), NEW, STILL OPEN (a severity change is noted), NOT PROVEN, FIXED and NOT COMPARED. FIXED needs an observed pass. A finding that is now `error`, `manual`, `skip` or missing from a run that selected its check is NOT PROVEN, never fixed. A check that ran in only one of the two runs (for example it was not selected) is NOT COMPARED. The header warns when the asa version, the mode, `--authorized`, `--no-dns`, `--no-ports` or the check selection differ; a report without a scope block (asa 0.1.x) has its flags marked unknown, never guessed. Reports for different targets are refused unless you pass `--allow-different-target`. Exit codes: 1 when a NEW or REGRESSED fail is at least `--fail-on-new` (default `high`), 2 on a file that is not an asa JSON report, and 0 otherwise.
+
+Findings are matched on the `finding_id` each JSON report carries (with `"report_schema": 1`; SARIF has it as the `asaFinding/v2` fingerprint). Ids for reports written without them are derived from the fields present, and the header says so. How the ids behave:
+
+- A live check has one id per check and site origin, however many paths it affects.
+- A code finding's id is the check, the file and what was matched, not the line, so a finding that moves keeps its id. Two identical findings in one file are told apart only by their order, so fixing the first can show the second as fixed and the first as still open.
+- A renamed file shows its findings as fixed plus new.
+
 ## Scope and safety
 
 This tool is for testing sites you own or have written permission to test. It is defensive: it contains no exploit payloads or bypass techniques, and its proof tests are built not to damage data or overload a service. Every network request, file write and environment read, with source references, is in [docs/TRUST.md](docs/TRUST.md).

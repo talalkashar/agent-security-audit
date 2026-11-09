@@ -11,7 +11,7 @@ import unicodedata
 from datetime import UTC, datetime
 from urllib.parse import quote
 
-from . import __version__, catalog
+from . import __version__, catalog, findings
 
 ORDER = {"fail": 0, "error": 1, "warn": 2, "manual": 3, "pass": 4, "skip": 5}
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -20,6 +20,8 @@ LAYERS = {1: "Physical", 2: "Data link", 3: "Network", 4: "Transport", 5: "Sessi
           7: "Application"}
 LAYER_COLUMNS = ("pass", "fail", "warn", "manual")
 FIX_FIRST_MAX = 10
+# Major version of the JSON report layout. `asa diff` refuses a report with a major it does not know.
+REPORT_SCHEMA = 1
 # One word per status everywhere a person reads results, each with a short plain explanation.
 STATUS_HELP = (
     ("fail", "a defense is missing; fix it"),
@@ -116,14 +118,16 @@ def to_json(target, results, scope=None):
     checks = catalog.by_id()
     extra = {"scope": scope} if scope else {}
     return json.dumps({
-        "tool": "agent-security-audit", "version": __version__, "target": target, "generated": _now(), **extra,
+        "tool": "agent-security-audit", "report_schema": REPORT_SCHEMA, "version": __version__, "target": target,
+        "generated": _now(), **extra,
         "counts": counts(results),
         "fix_first": [{"check_id": r.check_id, "severity": chk.severity, "title": chk.title, "fix": fix}
                       for r, chk, fix in fix_first(results)],
         "osi_layers": {str(n): row for n, row in layer_coverage(results).items()},
         "results": [
-            {**r.to_dict(), "title": checks[r.check_id].title, "severity": checks[r.check_id].severity,
-             "osi_layer": checks[r.check_id].layer, "cwe": list(checks[r.check_id].cwe)}
+            {**findings.annotate(r.to_dict(), target)[0], "title": checks[r.check_id].title,
+             "severity": checks[r.check_id].severity, "osi_layer": checks[r.check_id].layer,
+             "cwe": list(checks[r.check_id].cwe)}
             for r in sort_results(results)
         ],
     }, indent=2)
@@ -459,16 +463,19 @@ def to_sarif(target, results, scope=None):
         if not r.locations:
             sarif_results.append({**base, "message": {"text": _clean(r.summary) or chk.title},
                                   "locations": [{"physicalLocation": {"artifactLocation": {"uri": target}}}],
-                                  "partialFingerprints": _fingerprint(r.check_id, target)})
+                                  "partialFingerprints": {**_fingerprint(r.check_id, target),
+                                                          "asaFinding/v2": findings.finding_id(r.check_id, target)}})
         # Code audit results: one SARIF result per source location, relative to the project root.
-        for loc in r.locations:
+        ids = [loc["finding_id"] for loc in findings.annotate(r.to_dict(), target)[0].get("locations", [])]
+        for loc, fid in zip(r.locations, ids):
             line = max(1, int(loc.get("line") or 1))
             uri = quote(str(loc["path"]))
             sarif_results.append({
                 **base, "message": {"text": _clean(f"{loc.get('message') or r.summary}. {r.summary}")},
                 "locations": [{"physicalLocation": {
                     "artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}, "region": {"startLine": line}}}],
-                "partialFingerprints": _fingerprint(r.check_id, uri, line, _clean(loc.get("message") or "")),
+                "partialFingerprints": {**_fingerprint(r.check_id, uri, line, _clean(loc.get("message") or "")),
+                                        "asaFinding/v2": fid},
             })
     run = {"tool": {"driver": {"name": "agent-security-audit", "version": __version__,
                                "semanticVersion": __version__, "informationUri": REPO, "rules": rules}},
