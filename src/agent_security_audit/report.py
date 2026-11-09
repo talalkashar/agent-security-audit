@@ -106,9 +106,10 @@ def _pacing_lines(scope):
                      f"(429 or Retry-After), so it ended at {_rate_text(pace.get('final_rate'))} requests/s")
         lines.append(("Rate", text))
     if flags.get("exclude_path"):
-        text = ", ".join(repr(_plain(p, 200)) for p in flags["exclude_path"])
+        text = ", ".join(f'"{_plain(p, 200)}"' for p in flags["exclude_path"])  # as given: repr() doubles backslashes
         if pace.get("excluded_not_sent"):
-            text += f"; {pace['excluded_not_sent']} requests not sent"
+            n = pace["excluded_not_sent"]
+            text += f"; {n} path{'s' if n != 1 else ''} not requested"
         lines.append(("Excluded paths", text))
     return lines
 

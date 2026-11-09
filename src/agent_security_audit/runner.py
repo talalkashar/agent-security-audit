@@ -172,6 +172,17 @@ def excluded_result(check_id, result, why, sent):
                   list(result.evidence) if result is not None else [])
 
 
+def _home_not_excluded(client):
+    """The home page cannot be excluded, and that includes where / redirects to: follow it as checks will."""
+    try:
+        client.home()
+    except Excluded as exc:
+        raise ScopeError(f"the home page redirects to {_plain(exc.path, 100)}, which an exclude-path pattern "
+                         "matches; every check starts from the home page, so it cannot be excluded") from None
+    except BudgetExceeded:  # no room to follow it now: the checks report the budget themselves
+        pass
+
+
 def _rate(delay):
     return round(1 / delay, 3) if delay else None
 
@@ -240,9 +251,13 @@ def run(target, *, authorized=False, ids=None, areas=None, stacks=None, options=
             if final != target:
                 target = final
                 sent, slowed = client.sent, client.slowed
+                halved = client.halved
                 client = RecordingClient(target, timeout=timeout, budget=budget - client.sent, delay=client.delay,
                                          insecure=insecure, deadline=deadline, hosts=hosts, exclude=exclude)
+                client.halved = halved
                 _check_scope(target, client, authorized, private_needs_authorization)
+            if exclude:
+                _home_not_excluded(client)
             addresses = client.addresses()
         except Blocked as exc:
             raise ScopeError(_plain(str(exc), 300)) from exc
@@ -273,7 +288,7 @@ def run(target, *, authorized=False, ids=None, areas=None, stacks=None, options=
             continue
         ctx.cache.pop("data_cut", None)
         ctx.cache.pop("excluded", None)
-        asked, sent_before = client.excluded, client.sent
+        asked, sent_before, throttled = client.excluded, client.sent, client.throttled
         try:
             result = _call(fn, ctx, deadline)
         except Excluded as exc:  # it stopped at the excluded path
@@ -303,6 +318,12 @@ def run(target, *, authorized=False, ids=None, areas=None, stacks=None, options=
             # It read a crawl or script set a budget (or a page too slow to read) cut short: "nothing found" is not
             # proven.
             result = errored(check.id, f"{cut}; it saw only part of the site, so it cannot pass")
+        elif client.throttled > throttled and result.status in ("pass", "skip"):
+            # A 429 that outlasted the retry is no answer about the path asked for: "not served" is not proven.
+            n = client.throttled - throttled
+            result = errored(check.id, f"the target answered 429 (or 503 with Retry-After) to {n} request"
+                             f"{'s' if n != 1 else ''} even after waiting and retrying, so it cannot pass. Scan again "
+                             "later, with a lower --rate, or with this machine allowed in the firewall.")
         mark = ctx.cache.pop("excluded", None)  # it read a crawl that left excluded links out
         if mark or client.excluded > asked:
             result = excluded_result(check.id, result, mark or "a path it requested",
@@ -316,5 +337,5 @@ def run(target, *, authorized=False, ids=None, areas=None, stacks=None, options=
         record.update(started=started, finished=utc_now(), hosts_contacted=sorted(hosts),
                       requests_sent=sent + client.sent,
                       pacing={"rate": _rate(delay), "final_rate": _rate(client.delay), "slowed": slowed + client.slowed,
-                              "excluded_not_sent": client.excluded})
+                              "excluded_not_sent": len(client.excluded_paths)})
     return target, results

@@ -20,8 +20,10 @@ DEFAULT_RATE = 20.0  # requests per second; the client's long-standing 0.05 s mi
 MIN_RATE, MAX_RATE = 0.1, 20.0
 MAX_PATTERNS, MAX_PATTERN_LEN = 20, 200
 # A path longer than this is treated as excluded while exclusions are set, so an operator's regex never runs on a long,
-# site-chosen path (a crawl link can be up to the page size).
+# site-chosen path (a crawl link can be up to the page size). Regexes get the shorter limit: a pattern as ordinary as
+# /.*/.*/.*\.php backtracks in time that grows with a power of the path length (seconds at 1024 characters).
 MAX_MATCH_PATH = 2048
+MAX_REGEX_PATH = 256
 MAX_BACKOFF = 30.0  # the longest wait for one Retry-After
 DEFAULT_BACKOFF = 1.0  # a 429 with no usable Retry-After
 MAX_DELAY = 10.0  # halving the rate stops at one request every 10 s
@@ -68,6 +70,8 @@ class Exclusions:
         if len(patterns) > MAX_PATTERNS:
             raise ValueError(f"at most {MAX_PATTERNS} exclude-path patterns, got {len(patterns)}")
         self.glob = glob
+        self.max_path = MAX_MATCH_PATH if glob else MAX_REGEX_PATH
+        flag = "exclude_path" if glob else "--exclude-path"
         self.texts, self._tests = [], []
         for p in patterns:
             if not isinstance(p, str) or not p:
@@ -83,10 +87,10 @@ class Exclusions:
                 try:
                     rx = re.compile(p)
                 except re.error as exc:
-                    raise ValueError(f"--exclude-path {p[:60]!r} is not a valid regular expression: {exc}") from None
+                    raise ValueError(f"{flag} {p[:60]!r} is not a valid regular expression: {exc}") from None
                 self._tests.append(rx.fullmatch)
             if self._tests[-1]("/") or self._tests[-1](""):
-                raise ValueError(f"--exclude-path {p[:60]!r} matches the home page (/), which every check needs; "
+                raise ValueError(f"{flag} {p[:60]!r} matches the home page (/), which every check needs; "
                                  "it cannot be excluded")
             self.texts.append(p)
 
@@ -99,7 +103,7 @@ class Exclusions:
         if not self.texts:
             return False
         path = urlsplit(url).path or "/"
-        if len(path) > MAX_MATCH_PATH:
+        if len(path) > self.max_path:
             return True
         decoded = unquote(path)
         return any(test(path) or (decoded != path and test(decoded)) for test in self._tests)

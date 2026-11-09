@@ -18,7 +18,15 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, quote, urldefrag, urljoin, urlsplit
 
-from .http import NETWORK_ERRORS, TIME_BUDGET_MESSAGE, BudgetExceeded, Excluded, ResponseTooSlow, TimeBudgetExceeded
+from .http import (
+    NETWORK_ERRORS,
+    TIME_BUDGET_MESSAGE,
+    BudgetExceeded,
+    Excluded,
+    ResponseTooSlow,
+    TimeBudgetExceeded,
+    busy,
+)
 from .scope import same_origin
 
 DEFAULT_MAX_PAGES = 25
@@ -261,7 +269,11 @@ class _Crawler:
             self.stop("stopped early to keep request budget for the checks")
             return None
         try:
-            return self.client.get(url, cache=True)
+            resp = self.client.get(url, cache=True)
+            if busy(resp):  # still 429 after the client's retry: that page was never seen
+                self.site.cut = self.site.cut or (f"{urlsplit(url).path or '/'} kept answering {resp.status} "
+                                                  "(the target asked the scan to slow down)")
+            return resp
         except Excluded:  # never sent and cost no budget; checks that read this crawl cannot pass (see crawl())
             self.site.excluded += 1
         except TimeBudgetExceeded:

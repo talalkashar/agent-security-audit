@@ -72,6 +72,9 @@ class OffTarget(RuntimeError):
     pass
 
 
+MAX_EXCLUDED_PATHS = 10000  # distinct excluded paths remembered for the report
+
+
 class Excluded(RuntimeError):
     """The path is excluded by --exclude-path: the request was not sent and cost no budget."""
 
@@ -155,8 +158,11 @@ class Client:
         self.deadline = deadline  # time.monotonic() value after which no new request starts; None: no limit
         self.sent = 0
         self.exclude = exclude or Exclusions()
-        self.excluded = 0  # requests not sent because their path is excluded
-        self.slowed = 0  # times the target answered 429 (or 503 with Retry-After) and the rate was halved
+        self.excluded = 0  # attempts to request an excluded path (none was sent)
+        self.excluded_paths = set()  # the distinct excluded paths asked for, for the report (capped)
+        self.slowed = 0  # times the target answered 429 (or 503 with Retry-After)
+        self.throttled = 0  # answers still 429 (or 503 with Retry-After) after the one retry: nothing was seen
+        self.halved = False
         self._last = 0.0
         self._cache = {}
         self._cache_bytes = 0
@@ -190,17 +196,24 @@ class Client:
         """_send for the target, minus excluded paths, with one retry after a 429 or Retry-After."""
         if self.exclude.match(url):
             self.excluded += 1
+            if len(self.excluded_paths) < MAX_EXCLUDED_PATHS:
+                self.excluded_paths.add(urlsplit(url).path or "/")
             raise Excluded(urlsplit(url).path or "/")
         resp = self._send(method, url, headers, body, cache)
         if not backoff or not busy(resp):
             return resp
         wait = retry_after(resp.get("retry-after"))
         self.slowed += 1
-        self.delay = max(self.delay, min(self.delay * 2, MAX_DELAY))  # half the rate for the rest of the run
+        if not self.halved:  # once per run: a firewall that throttles every probe path must not compound it
+            self.halved = True
+            self.delay = max(self.delay, min(self.delay * 2, MAX_DELAY))
         if self.deadline is not None and time.monotonic() + wait >= self.deadline:
             raise TimeBudgetExceeded(TIME_BUDGET_MESSAGE)
         _pause(wait)
-        return self._send(method, url, headers, body, cache)
+        resp = self._send(method, url, headers, body, cache)
+        if busy(resp):  # still refused: this answer says nothing about the path (the runner keeps it from a pass)
+            self.throttled += 1
+        return resp
 
     def external(self, method, url, *, headers=None, body=None):
         """Request another https host. Only opt-in checks (DNS resolver, the site's own Supabase project) use this."""

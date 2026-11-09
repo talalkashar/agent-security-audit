@@ -28,8 +28,10 @@ HOME = '<html><body><a href="/about">About</a> <a href="/admin/panel">Admin</a><
 class Stub:
     """A 127.0.0.1 site that counts hits per path. busy maps a path to the 429 answers it gives before a 200."""
 
-    def __init__(self, busy=None, login_limit=None):
+    def __init__(self, busy=None, login_limit=None, pages=None, always_busy=False):
         self.hits, self.busy, self.login_limit = {}, {k: list(v) for k, v in (busy or {}).items()}, login_limit
+        # pages: path -> (status, body, headers) answered before the defaults; always_busy: 429 on every path but GET /.
+        self.pages, self.always_busy = dict(pages or {}), always_busy
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -51,6 +53,12 @@ class Stub:
                 if stub.busy.get(path):
                     retry = stub.busy[path].pop(0)
                     self.answer(429, b"slow down", headers=[("Retry-After", retry)] if retry is not None else [])
+                elif stub.always_busy and path != "/":
+                    self.answer(429, b"slow down", headers=[("Retry-After", "0")])
+                elif path in stub.pages:
+                    status, body, headers = stub.pages[path]
+                    self.answer(status, body.encode(), "application/javascript" if path.endswith(".js") else
+                                "text/html", headers)
                 elif path == "/":
                     self.answer(200, HOME.encode())
                 elif path == "/.well-known/security.txt":
@@ -59,6 +67,10 @@ class Stub:
                     self.answer(200, b"<html><body>ok</body></html>")
                 else:
                     self.answer(404, b"not found")
+
+            def do_TRACE(self):
+                stub.hits[self.path] = stub.hits.get(self.path, 0) + 1
+                self.answer(429 if stub.always_busy else 405, b"no", headers=[("Retry-After", "0")])
 
             def do_POST(self):
                 path = self.path
@@ -300,7 +312,7 @@ class BackoffTest(StubCase):
         self.assertIn("20 requests/s", text["Rate"])
         self.assertIn("slow down 1 time", text["Rate"])
         self.assertIn("ended at 10 requests/s", text["Rate"])
-        self.assertIn("'/admin/.*'", text["Excluded paths"])
+        self.assertIn('"/admin/.*"', text["Excluded paths"])
         self.assertNotIn("exclude_path", text["Flags"])
 
 
@@ -407,6 +419,125 @@ class ProbePortPacedTest(unittest.TestCase):
             c.probe_port(port)
         self.assertEqual(len(waits), 1)
         self.assertGreater(waits[0], 0.9)
+
+
+KEY = "sk_" + "live_" + "FAKE0000000000000000000000"  # built at run time so secret scanners leave this file alone
+SCRIPT_SITE = {
+    "/": (200, '<html><body><script src="/static/app.js"></script><a href="/private/page">p</a></body></html>', ()),
+    "/private/page": (200, '<html><body><script src="/static/secret.js"></script></body></html>', ()),
+    "/static/app.js": (200, "console.log(1)", ()),
+    "/static/secret.js": (200, f'const pay="{KEY}";', ()),
+}
+
+
+class SharedCacheExclusionTest(StubCase):
+    """Script sets and CMS hints are built once from the crawl: every later reader carries its exclusion mark."""
+
+    def stub_args(self):
+        return {"pages": SCRIPT_SITE}
+
+    def run_ids(self, ids, **kw):
+        record = {}
+        _, results = runner.run(self.stub.url, ids=ids, delay=0, record=record, **kw)
+        return {r.check_id: r for r in results}, record
+
+    def test_later_readers_of_the_script_set_cannot_pass(self):
+        results, _ = self.run_ids(["BROWSER-23", "NEXT-01", "NEXT-02"], exclude=Exclusions([r"/private/.*"]))
+        for cid, r in results.items():
+            self.assertNotEqual(r.status, "pass", f"{cid}: {r.summary}")
+        self.assertEqual(results["NEXT-01"].status, "manual", results["NEXT-01"].summary)
+        self.assertNotIn("/static/secret.js", self.stub.hits)
+
+    def test_two_generic_readers_of_scripts_and_cms(self):
+        from agent_security_audit.checks import cms, exposure
+        for name, build in (("scripts", exposure.scripts), ("cms", cms.detect)):
+            with self.subTest(cache=name):
+                def reads(ctx, build=build):
+                    build(ctx)
+                    return passed("INFRA-05", "nothing found")
+                with mock.patch.dict(REGISTRY, {"INFRA-05": reads, "INFRA-04": reads}):
+                    results, _ = self.run_ids(["INFRA-04", "INFRA-05"], exclude=Exclusions([r"/private/.*"]))
+                self.assertEqual([r.status for r in results.values()], ["manual", "manual"])
+
+    def test_excluding_one_script_keeps_the_finding_in_another(self):
+        results, record = self.run_ids(["BROWSER-23", "NEXT-01", "NEXT-02"],
+                                       exclude=Exclusions([r"/static/app\.js"]))
+        self.assertEqual(results["NEXT-01"].status, "fail", results["NEXT-01"].summary)
+        self.assertNotEqual(results["NEXT-02"].status, "pass")
+        self.assertNotIn("/static/app.js", self.stub.hits)
+        self.assertEqual(record["pacing"]["excluded_not_sent"], 1)  # distinct paths, not attempts
+
+
+class StillBusyTest(StubCase):
+    def stub_args(self):
+        return {"always_busy": True}
+
+    def test_answers_still_429_after_the_retry_never_pass(self):
+        _, results = runner.run(self.stub.url, ids=["INFRA-04", "API-21", "API-22", "API-24"], delay=0)
+        for r in results:
+            self.assertEqual(r.status, "error", f"{r.check_id}: {r.summary}")
+            self.assertIn("429", r.summary)
+
+    def test_a_crawl_page_still_429_marks_the_crawl_cut(self):
+        site = None
+
+        def fn(ctx):
+            nonlocal site
+            site = crawl(ctx)
+            return passed("INFRA-05", "clean")
+        result, _ = self.run_with("INFRA-05", fn)
+        self.assertEqual(result.status, "error")
+        self.assertIn("kept answering 429", site.cut)
+
+    def test_rate_is_halved_once_per_run(self):
+        c = Client(self.stub.url, delay=0.05)
+        for path in ("/a", "/b", "/c", "/d"):
+            c.get(path)
+        self.assertEqual((c.slowed, c.throttled, c.delay), (4, 4, 0.1))
+
+
+class SlowRateLoginProbeTest(StubCase):
+    def test_no_limit_seen_at_a_slow_rate_is_manual(self):
+        opts = {"rate_limit_path": "/api/login", "rate_limit_attempts": 12}
+        _, results = runner.run(self.stub.url, ids=["API-01"], rate=1, options=opts)
+        self.assertEqual(results[0].status, "manual", results[0].summary)
+        self.assertIn("attempts sent at 1 requests/s", results[0].evidence)
+        _, results = runner.run(self.stub.url, ids=["API-01"], delay=0, options=opts)
+        self.assertEqual(results[0].status, "warn")  # the default pace keeps the old verdict
+
+
+class HomeRedirectExcludedTest(StubCase):
+    def stub_args(self):
+        return {"pages": {"/": (302, "", (("Location", "/app/"),)), "/app/": (200, "<html>app</html>", ())}}
+
+    def test_exclusion_of_the_page_home_redirects_to_exits_2(self):
+        with self.assertRaises(runner.ScopeError):
+            runner.run(self.stub.url, ids=["INFRA-05"], delay=0, exclude=Exclusions([r"/app/.*"]))
+        self.assertNotIn("/app/", self.stub.hits)
+        code, _, err = call("scan", self.stub.url, "--exclude-path", "/app/.*", "--check", "INFRA-05")
+        self.assertEqual(code, 2)
+        self.assertIn("redirects to /app/", err)
+
+
+class ExclusionTextTest(unittest.TestCase):
+    def test_regex_paths_over_256_count_as_excluded_and_stay_fast(self):
+        ex = Exclusions([r"/.*/.*/.*/.*\.php"])
+        long_path = "http://h" + "/a" * 200
+        start = time.monotonic()
+        self.assertTrue(ex.match(long_path))
+        self.assertFalse(ex.match("http://h" + "/a" * 127))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertFalse(Exclusions(["/x*"], glob=True).match(long_path))  # the linear glob keeps the long limit
+
+    def test_errors_name_the_option_of_the_interface(self):
+        with self.assertRaisesRegex(ValueError, r"^exclude_path '/\*'"):
+            Exclusions(["/*"], glob=True)
+        with self.assertRaisesRegex(ValueError, r"^--exclude-path '/\.\*'"):
+            Exclusions(["/.*"])
+
+    def test_scope_shows_the_pattern_as_given(self):
+        scope = report.run_scope(interface="cli", mode="scan", flags={"exclude_path": [r"/\.well-known/.*"]})
+        self.assertEqual(dict(report.scope_lines(scope))["Excluded paths"], '"/\\.well-known/.*"')
 
 
 if __name__ == "__main__":
