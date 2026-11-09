@@ -329,7 +329,7 @@ def error_leaks(ctx):
         ("POST", f"/api/asa-missing-{token}", "{", {"Content-Type": "application/json"}),
     ]
     extra = login_endpoint(ctx)
-    if extra:
+    if extra and not extra["refused"]:
         probes.append(("POST", extra["path"], "{", {"Content-Type": "application/json"}))
     leaks, handled, ev = [], [], []
     for method, path, body, headers in probes:

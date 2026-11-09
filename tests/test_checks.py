@@ -445,7 +445,7 @@ class SensitiveFilesTest(unittest.TestCase):
     def test_one_line_or_lowercase_env_fails(self):
         for env in ("DATABASE_URL=postgres://u:p@h/db\n", "db_password=x\napi_key=y\n", "export api_key = y"):
             with self.subTest(env=env):
-                ctx = ctx_for(lambda m, u, h, b: resp(200, [("Content-Type", "text/plain")], env)
+                ctx = ctx_for(lambda m, u, h, b, env=env: resp(200, [("Content-Type", "text/plain")], env)
                               if u.endswith("/.env") else resp(404))
                 self.assertEqual(exposure.sensitive_files(ctx).status, "fail")
 
