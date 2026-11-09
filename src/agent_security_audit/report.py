@@ -8,7 +8,7 @@ import json
 import re
 import unicodedata
 from datetime import UTC, datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from . import __version__, catalog
 
@@ -19,6 +19,10 @@ LAYERS = {1: "Physical", 2: "Data link", 3: "Network", 4: "Transport", 5: "Sessi
           7: "Application"}
 LAYER_COLUMNS = ("pass", "fail", "warn", "manual")
 FIX_FIRST_MAX = 10
+# The count line uses the status names themselves, so it reads the same as the results table and README's "How to
+# read results". The three that need a gloss get one.
+COUNT_LABELS = (("fail", "fail"), ("warn", "warn"), ("error", "error (could not run)"), ("manual", "manual"),
+                ("pass", "pass"), ("skip", "skip (does not apply)"))
 DISCLAIMER = ("A pass means the defense was observed working on this target at this time. It is not a guarantee "
               "that the site has no other flaws.")
 
@@ -58,10 +62,62 @@ def layer_coverage(results):
     return out
 
 
-def to_json(target, results):
+def count_line(results):
+    c = counts(results)
+    return " · ".join(f"{c[k]} {label}" for k, label in COUNT_LABELS)
+
+
+def run_config(command, target, *, interface="cli", authorized=False, allow_supabase=False, no_dns=False,
+               no_ports=False, no_osv=False, code_path=None, auto_only=False, dns_resolver=None):
+    """The settings a report was made with, and the hosts the run was allowed to contact, for the audit trail.
+    The host list is worked out from the settings: a host is listed when some selected check may contact it."""
+    from .checks.dns_email import DEFAULT_RESOLVER
+    from .scope import is_local_host, owned
+
+    if command == "code":
+        hosts = [] if no_osv else ["api.osv.dev (OSV dependency lookup: package names and versions)"]
+        return {"interface": interface, "command": "code", "code_path": target, "no_osv": bool(no_osv),
+                "hosts": hosts}
+    host = urlsplit(target).hostname or ""
+    active = owned(target, bool(authorized))
+    hosts = [f"{host} (the target: HTTP and HTTPS requests, TLS handshakes"
+             + ("" if no_ports else ", TCP connects to database and admin ports") + ")"]
+    if not no_dns and not is_local_host(host):
+        resolver = urlsplit(dns_resolver or DEFAULT_RESOLVER).hostname or dns_resolver
+        hosts += [f"{resolver} (DNS-over-HTTPS: names under the target's domain)",
+                  "mta-sts.<the target's mail domain> (only when its DNS publishes MTA-STS)"]
+    if allow_supabase and active:
+        hosts.append("the site's own Supabase project (from its JavaScript; row counts only)")
+    if code_path and not no_osv:
+        hosts.append("api.osv.dev (OSV dependency lookup: package names and versions)")
+    out = {"interface": interface, "command": "scan", "authorized": bool(authorized),
+           "authorized_by": ("--authorized flag" if interface == "cli" else "authorized=true from the agent")
+           if authorized else None,
+           "active_probes": active, "allow_supabase": bool(allow_supabase), "no_dns": bool(no_dns),
+           "no_ports": bool(no_ports), "dns_resolver": None if no_dns else (dns_resolver or DEFAULT_RESOLVER),
+           "auto_only": bool(auto_only), "code_path": code_path, "no_osv": bool(no_osv) if code_path else None,
+           "hosts": hosts}
+    return out
+
+
+def _run_rows(run):
+    """(name, plain text value) pairs for the Markdown and HTML run block."""
+    def text(v):
+        if isinstance(v, bool):
+            return "yes" if v else "no"
+        if v is None:
+            return "n/a"
+        if isinstance(v, list):
+            return "; ".join(map(str, v)) or "none"
+        return str(v)
+    return [(k.replace("_", " "), text(v)) for k, v in run.items()]
+
+
+def to_json(target, results, run=None):
     checks = catalog.by_id()
     return json.dumps({
         "tool": "agent-security-audit", "version": __version__, "target": target, "generated": _now(),
+        **({"run": run} if run else {}),
         "counts": counts(results),
         "fix_first": [{"check_id": r.check_id, "severity": chk.severity, "title": chk.title, "fix": fix}
                       for r, chk, fix in fix_first(results)],
@@ -101,7 +157,14 @@ def _clean(text, limit=MAX_TEXT):
     the length. Summaries and evidence carry values the scanned site chose, so they must not be able to start new
     Markdown lines or hide text."""
     text = CONTROL.sub(" ", strip_invisible(text)).strip()
-    return text if len(text) <= limit else text[:limit] + "..."
+    return text if len(text) <= limit else _cut(text, limit)
+
+
+def _cut(text, limit):
+    """text cut to about limit characters at a word boundary when one is near, so a word is not split."""
+    head = text[:limit]
+    space = head.rfind(" ")
+    return (head[:space].rstrip(" ,;:") if space > limit * 0.6 else head) + "..."
 
 
 def _md_escape(text):
@@ -136,16 +199,14 @@ def _md_code(text):
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
-def to_markdown(target, results):
+def to_markdown(target, results, run=None):
     checks = catalog.by_id()
-    c = counts(results)
     lines = [
-        f"# Security proof report: {target}",
+        f"# Security proof report: {_md_escape(target)}",
         "",
         f"Generated {_now()} by agent-security-audit {__version__}.",
         "",
-        (f"**{c['fail']} failed · {c['warn']} warnings · {c['error']} could not run · {c['manual']} to check in code "
-        f"· {c['pass']} passed · {c['skip']} not applicable**"),
+        f"**{count_line(results)}**",
         "",
         "## Fix these first",
         "",
@@ -170,6 +231,9 @@ def to_markdown(target, results):
                 lines += ["", "Evidence:", ""] + [f"- {_md_code(e)}" for e in r.evidence[:20]]
             fix = _md_inline(r.fix) if r.fix else chk.build
             lines += ["", f"Fix: {fix}"]
+    if run:
+        lines += ["", "## Run configuration and hosts", ""]
+        lines += [f"- {name}: {_md_escape(value)}" for name, value in _run_rows(run)]
     lines += ["", DISCLAIMER]
     return "\n".join(lines) + "\n"
 
@@ -182,25 +246,41 @@ def _plain(text, limit=MAX_TEXT):
     return C1_CONTROL.sub(" ", _clean(text, limit))
 
 
-def summary_text(target, results, hint=""):
-    """A compact plain-text summary for a terminal or an agent: counts, then what to fix first."""
+def summary_text(target, results, hint="", next_steps=()):
+    """A compact plain-text summary for a terminal or an agent: counts, then what to fix first, each with its first
+    source location when the result has one. next_steps are lines shown when manual or error rows exist."""
     c = counts(results)
-    lines = [f"asa: {target}",
-             (f"{c['fail']} failed · {c['warn']} warnings · {c['error']} could not run · {c['manual']} to check in "
-              f"code · {c['pass']} passed · {c['skip']} not applicable"), ""]
+    lines = [f"asa: {_plain(target)}", count_line(results), ""]
     first = fix_first(results)
     if first:
         lines.append("Fix these first:")
         for i, (r, chk, fix) in enumerate(first, 1):
-            lines += [f"{i:>2}. [{chk.severity}] {r.check_id} {_plain(chk.title)}: {_plain(r.summary, 160)}",
-                      f"    Fix: {_plain(fix, 200)}"]
+            lines.append(f"{i:>2}. [{chk.severity}] {r.check_id} {_plain(chk.title)}: {_plain(r.summary, 160)}")
+            if r.locations:
+                loc = r.locations[0]
+                more_locs = f" (and {len(r.locations) - 1} more)" if len(r.locations) > 1 else ""
+                lines.append(f"    At: {_plain(loc.get('path', ''), 200)}:{_plain(loc.get('line') or 1, 12)}"
+                             + more_locs)
+            shown = _plain(fix, 200)
+            if shown != _plain(fix, len(str(fix)) + 1):  # cut: point at the full rule instead
+                shown += f" (full rule: asa show {r.check_id})"
+            lines.append(f"    Fix: {shown}")
         more = c["fail"] - len(first)
         if more > 0:
             lines.append(f"    ...and {more} more failed checks in the full report.")
     else:
         lines.append("Nothing failed.")
+    notes = []
+    if c["manual"]:
+        notes.append(f"{c['manual']} manual: not proven by this run; `asa show <ID>` gives each one's proof steps.")
+    if c["error"]:
+        notes.append(f"{c['error']} error: the check could not run, so it is not a pass; the full report says why.")
+    if c["manual"] or c["error"]:
+        notes += [_plain(s, 300) for s in next_steps if s]
+    if notes:
+        lines += ["", *notes]
     if hint:
-        lines += ["", hint]
+        lines += ["", _plain(hint, 300)]
     return "\n".join(lines) + "\n"
 
 
@@ -251,14 +331,12 @@ def _status(status):
     return f'<span class="s s-{_h(status)}">{_h(status)}</span>'
 
 
-def to_html(target, results):
+def to_html(target, results, run=None):
     """One self-contained page: inline CSS, no scripts, no external requests. Every value from the target is
     escaped, and a Content-Security-Policy forbids loading anything even if escaping were ever missed."""
     checks = catalog.by_id()
     c = counts(results)
     ordered = sort_results(results)
-    labels = (("fail", "failed"), ("warn", "warnings"), ("error", "could not run"), ("manual", "to check in code"),
-              ("pass", "passed"), ("skip", "not applicable"))
     out = ["<!doctype html>", '<html lang="en">', "<head>", '<meta charset="utf-8">',
            '<meta name="viewport" content="width=device-width, initial-scale=1">',
            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
@@ -267,7 +345,7 @@ def to_html(target, results):
            f"<h1>Security proof report: {_h(target)}</h1>",
            f'<p class="muted">Generated {_h(_now())} by agent-security-audit {_h(__version__)}.</p>',
            '<ul class="counts">']
-    out += [f'<li class="s-{k}"><b>{c[k]}</b>{label}</li>' for k, label in labels]
+    out += [f'<li class="s-{k}"><b>{c[k]}</b>{_h(label)}</li>' for k, label in COUNT_LABELS]
     out += ["</ul>", "<h2>Fix these first</h2>"]
     first = fix_first(results)
     if first:
@@ -302,6 +380,10 @@ def to_html(target, results):
                 out.append("<p>Evidence:</p>")
                 out += [f"<pre>{_h(e)}</pre>" for e in r.evidence[:20]]
             out += [f"<p>Fix: {_h_inline(r.fix or chk.build)}</p>", "</section>"]
+    if run:
+        out += ["<h2>Run configuration and hosts</h2>", '<div class="wrap"><table><tbody>']
+        out += [f'<tr><th>{_h(name)}</th><td class="cell">{_h(value)}</td></tr>' for name, value in _run_rows(run)]
+        out.append("</tbody></table></div>")
     out += [f"<footer><p>{_h(DISCLAIMER)}</p></footer>", "</body>", "</html>"]
     return "\n".join(out) + "\n"
 
@@ -343,7 +425,7 @@ def _fingerprint(*parts):
     return {"asaFinding/v1": hashlib.sha256("|".join(map(str, parts)).encode()).hexdigest()[:32]}
 
 
-def to_sarif(target, results):
+def to_sarif(target, results, run=None):
     """SARIF 2.1.0 for GitHub code scanning: one rule per check that ran, one result per failed or warned check
     (or per source location for the code audit). Valid against the OASIS schema; see tests/test_report.py."""
     checks = catalog.by_id()
@@ -371,9 +453,11 @@ def to_sarif(target, results):
                     "artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}, "region": {"startLine": line}}}],
                 "partialFingerprints": _fingerprint(r.check_id, uri, line, _clean(loc.get("message") or "")),
             })
+    sarif_run = {"tool": {"driver": {"name": "agent-security-audit", "version": __version__,
+                                     "semanticVersion": __version__, "informationUri": REPO, "rules": rules}},
+                 "results": sarif_results}
+    if run:
+        sarif_run["invocations"] = [{"executionSuccessful": True, "properties": run}]
     return json.dumps({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
-        "runs": [{"tool": {"driver": {"name": "agent-security-audit", "version": __version__,
-                                      "semanticVersion": __version__, "informationUri": REPO, "rules": rules}},
-                  "results": sarif_results}],
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [sarif_run],
     }, indent=2)

@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 
+from . import __version__
+
 NAME = "agent-security-audit"
 REPO = "https://github.com/talalkashar/agent-security-audit"
 AGENTS = ("claude-code", "claude-desktop", "cursor", "vscode", "windsurf", "codex", "gemini", "antigravity")
@@ -52,8 +54,14 @@ _PROJECT_CONFIGS = (".mcp.json", ".vscode/mcp.json", ".cursor/mcp.json")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
+def uvx_source():
+    """This release's tag in the repository. A config that runs `uvx --from` the bare repository would fetch whatever
+    the default branch holds each time uv refreshes, so it is pinned to the version that wrote it."""
+    return f"git+{REPO}@v{__version__}"
+
+
 def server_command(uvx=False):
-    """The command and args the agent runs: the installed asa-mcp by absolute path, else uvx from the repository."""
+    """The command and args the agent runs: the installed asa-mcp by absolute path, else uvx from this release's tag."""
     if not uvx:
         found = shutil.which("asa-mcp")
         if not found:
@@ -61,7 +69,7 @@ def server_command(uvx=False):
             found = str(beside) if beside.is_file() else None
         if found and not _ephemeral(found):
             return found, []
-    return "uvx", ["--from", f"git+{REPO}", "asa-mcp"]
+    return "uvx", ["--from", uvx_source(), "asa-mcp"]
 
 
 def _ephemeral(path):
@@ -69,7 +77,11 @@ def _ephemeral(path):
     real = Path(path).resolve()
     if any(part.startswith("archive-v") for part in real.parts):  # uv's cached tool environments
         return True
-    return Path(tempfile.gettempdir()).resolve() in real.parents
+    # gettempdir() is a per-user folder on macOS, so /tmp and /var/tmp are named as well.
+    temps = {Path(tempfile.gettempdir()).resolve()}
+    if os.name != "nt":
+        temps |= {Path("/tmp").resolve(), Path("/var/tmp").resolve()}
+    return any(t in real.parents for t in temps)
 
 
 def _appdata(home):
@@ -129,6 +141,8 @@ def _read(path):
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+    except UnicodeDecodeError as exc:  # never rewrite a file this cannot read faithfully
+        raise InstallError(f"{path} is not UTF-8 text; it was left as is") from exc
     except OSError as exc:
         raise InstallError(f"cannot read {path}: {exc.strerror or exc}") from exc
 
@@ -356,10 +370,9 @@ def _replace_config(parent, name, text):
                     fd = os.open(backup, flags, 0o600, dir_fd=parent)
                 except FileExistsError as exc:
                     raise InstallError(f"refusing to replace existing backup {backup}") from exc
-                with os.fdopen(fd, "wb") as saved:
+                with os.fdopen(fd, "wb") as saved:  # stays 0600: a config can hold tokens in its env entries
                     backup_owned = os.fstat(saved.fileno())
                     shutil.copyfileobj(original, saved)
-                    os.fchmod(saved.fileno(), mode)
         # Unpredictable, exclusive names in the anchored directory. No user temp name is removed.
         for _ in range(16):
             tmp = f".{name}.{secrets.token_hex(12)}"
