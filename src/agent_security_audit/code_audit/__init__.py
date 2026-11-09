@@ -10,7 +10,7 @@ The one network call is the OSV vulnerability lookup for locked dependencies (tu
 from __future__ import annotations
 
 from .. import catalog
-from ..model import Result, errored
+from ..model import UNLISTED, Result, errored
 from . import ci, deps, nextjs, patterns, request_input, secrets, sql
 from .project import Project
 
@@ -21,6 +21,7 @@ CHECKS = tuple(dict.fromkeys(cid for mod in (*MODULES, deps) for cid in mod.CHEC
 # request on the running system. The analyzers report these as manual with the evidence; run() enforces it.
 NO_STATIC_PASS = frozenset({"NEXT-05", "NEXT-06", "ACCESS-11", "AUTH-01", "ACCESS-01", "ACCESS-02", "ACCESS-06",
                             "NEXT-15"})
+MAX_UNREAD = 100  # unread files named on one result; past it the result says UNLISTED
 
 
 def run(path=".", *, osv=True, osv_query=None, timeout=20.0, ids=None, areas=None):
@@ -45,6 +46,8 @@ def run(path=".", *, osv=True, osv_query=None, timeout=20.0, ids=None, areas=Non
         _not_proven(guessed, "A static read cannot prove this check.")
     if gap := project.coverage_gap():
         results = _not_proven(results, f"The audit did not cover the whole project: {gap}.")
+        for r in results:
+            r.unread = [*r.unread, UNLISTED]
     known = catalog.by_id()
     wanted = {i.upper() for i in ids} if ids else None
     out = [r for r in results if r.check_id in known and (wanted is None or r.check_id in wanted)
@@ -61,7 +64,7 @@ def _not_proven(results, note):
     for r in results:
         if r.status == "pass":
             r = Result(r.check_id, "manual", f"Not proven: {note} {r.summary}", r.evidence + [note], r.fix,
-                       r.locations)
+                       r.locations, r.unread)
         out.append(r)
     return out
 
@@ -71,8 +74,11 @@ def _unread(results, project):
     if not files:
         return results
     shown = ", ".join(files[:5]) + (f" and {len(files) - 5} more" if len(files) > 5 else "")
-    return _not_proven(results, f"{len(files)} file{'' if len(files) == 1 else 's'} over the size cap "
-                                f"{'was' if len(files) == 1 else 'were'} not read ({shown}).")
+    out = _not_proven(results, f"{len(files)} file{'' if len(files) == 1 else 's'} over the size cap "
+                               f"{'was' if len(files) == 1 else 'were'} not read ({shown}).")
+    for r in out:  # a fail keeps its status, but its locations in these files are unknown, not gone
+        r.unread = files[:MAX_UNREAD] + ([UNLISTED] if len(files) > MAX_UNREAD else [])
+    return out
 
 
 # Lower is stronger evidence of a flaw when merging a code result with a live one.
@@ -108,6 +114,6 @@ def merge(live, code):
             evidence += [f"{src_other} ({other.status}): {other.summary}"] + [f"{src_other}: {e}" for e in
                                                                              other.evidence[:10]]
         out.append(Result(keep.check_id, keep.status, keep.summary, evidence, keep.fix,
-                          keep.locations or other.locations))
+                          keep.locations or other.locations, c.unread))
     out += sorted(by_id.values(), key=lambda r: (_MERGE_RANK[r.status], r.check_id))
     return out

@@ -64,20 +64,23 @@ exit codes:
 `asa <url> ...` is the same as `asa scan <url> ...`."""
 
 DIFF_EPILOG = """buckets: REGRESSED (pass -> fail/warn), NEW, STILL OPEN, NOT PROVEN (fail/warn -> error, manual,
-skip or missing; never counted as fixed), FIXED (fail/warn -> pass only), NOT COMPARED (ran in one run only).
+skip or missing, or pass -> error, manual or skip; never counted as fixed), FIXED (fail/warn -> pass only), NOT
+COMPARED (ran in one run only).
 
 exit codes:
   0 ok · 1 a NEW or REGRESSED fail at or above --fail-on-new · 2 bad input or different targets"""
 
 
 def scan_flags(*, authorized, allow_supabase, auto_only, no_dns, dns_resolver, no_ports, rate_limit_path,
-               rate_limit_method, budget, max_time, max_pages, code, osv, insecure=False, checks=None):
+               rate_limit_method, budget, max_time, max_pages, code, osv, insecure=False, checks=None, areas=None,
+               stacks=None):
     """The settings of a scan, as recorded in the report's scope block (CLI and MCP alike)."""
     return {"authorized": bool(authorized), "allow_supabase": bool(allow_supabase), "auto_only": bool(auto_only),
             "insecure": bool(insecure), "no_dns": bool(no_dns),
             "dns_resolver": None if no_dns else (dns_resolver or DEFAULT_RESOLVER), "no_ports": bool(no_ports),
             "rate_limit_path": rate_limit_path, "rate_limit_method": rate_limit_method, "budget": budget,
-            "max_time": max_time, "max_pages": max_pages, "checks": list(checks or []), "code": code,
+            "max_time": max_time, "max_pages": max_pages, "checks": list(checks or []),
+            "areas": list(areas or []), "stacks": list(stacks or []), "code": code,
             "osv": bool(code) and bool(osv)}
 
 
@@ -427,7 +430,8 @@ def _main(argv=None):
                            no_dns=args.no_dns, dns_resolver=args.dns_resolver, no_ports=args.no_ports,
                            rate_limit_path=args.rate_limit_path, rate_limit_method=options["rate_limit_method"],
                            budget=args.budget, max_time=args.max_time, max_pages=args.max_pages, code=args.code,
-                           osv=not args.no_osv, insecure=args.insecure, checks=_csv(args.check))
+                           osv=not args.no_osv, insecure=args.insecure, checks=_csv(args.check),
+                           areas=_csv(args.area), stacks=stacks)
         scope = report.run_scope(interface="cli", mode="scan+code" if args.code else "scan", flags=flags,
                                  started=record.get("started", started), finished=runner.utc_now(), hosts=hosts,
                                  requests_sent=record.get("requests_sent"))

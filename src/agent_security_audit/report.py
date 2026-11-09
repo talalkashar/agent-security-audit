@@ -559,13 +559,26 @@ JSONL_SCHEMA = 1  # major version of the JSON Lines field names; a renamed or re
 ECS_SEVERITY = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 
 
+def _scope_data(value, depth=0):
+    """A copy of a scope block with every string cleaned and capped, lists and nesting bounded, for the run event."""
+    if isinstance(value, str):
+        return _plain(value, 300)
+    if isinstance(value, dict) and depth < 4:
+        return {_plain(k, 100): _scope_data(v, depth + 1) for k, v in list(value.items())[:100]}
+    if isinstance(value, (list, tuple)) and depth < 4:
+        return [_scope_data(v, depth + 1) for v in value[:100]]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _plain(_flag(value), 300)
+
+
 def to_jsonl(target, results, scope=None, *, now=_now):
     """JSON Lines for log pipelines (Splunk, Elastic, Sentinel): one event per result per source location (a result
     with no locations is one event), then one event with event.kind "run" carrying the scope and counts. Fields are
     ECS-style and nested as ECS JSON is (event.kind is {"event": {"kind": ...}}). Every line carries asa.schema. The
     timestamp is the run's finish time from the scope, else now()."""
     checks = catalog.by_id()
-    scope = scope or {}
+    scope = _scope_data(scope or {})
     stamp = scope.get("finished") or scope.get("started") or now()
     site = findings.origin(target)
     url = {"original": _plain(target, 300), "domain": urlsplit(site).hostname} if site else None

@@ -60,7 +60,8 @@ def normalize_path(path):
 
 def normalize_token(text):
     """The matched token with whitespace collapsed, quoted literals emptied and every digit run turned into 0."""
-    text = " ".join(str(text or "").split())[:MAX_TOKEN]
+    # Cut before splitting: a report file can hold a token of many megabytes.
+    text = " ".join(str(text or "")[:MAX_TOKEN * 4].split())[:MAX_TOKEN]
     text = QUOTED.sub(lambda m: m.group(0)[0] * 2, text)
     return DIGITS.sub("0", text)
 
@@ -94,40 +95,46 @@ def location_ids(check_id, locations, tokens):
 def _tokens_from_evidence(locations, evidence):
     """The token for each location of a report written without finding ids. A code finding's evidence line is
     "path:line: message: snippet" (with a "code: " or "live: " prefix after a merge), so the snippet is recovered from
-    it; a location with no matching line falls back to its message."""
+    it; a location with no matching line falls back to its message (None in the second list: that id cannot match
+    one computed from the snippet)."""
     lines = []
     for e in (evidence if isinstance(evidence, list) else [])[:MAX_EVIDENCE_SCAN]:
         if isinstance(e, str):
             for prefix in ("code: ", "live: "):
                 e = e.removeprefix(prefix)
             lines.append(e)
-    out = []
+    out, matched = [], []
     for loc in locations:
         msg = str(loc.get("message") or "")[:MAX_TOKEN * 4]
         head = f"{str(loc.get('path'))[:MAX_TOKEN * 4]}:{loc.get('line')}: {msg}"
-        token = msg
+        token, found = msg, False
         for e in lines:
             if e.startswith(head + ": "):
-                token = e[len(head) + 2:]
+                token, found = e[len(head) + 2:len(head) + 2 + MAX_TOKEN * 4], True
                 break
         out.append(token)
-    return out
+        matched.append(found)
+    return out, matched
 
 
 def annotate(result, target):
     """(row, derived): a copy of a report result (Result.to_dict() or a row read from a report file) with finding_id
     on it and on each location. Well-formed ids already present are kept; derived is True when any id had to be
-    computed for a location."""
+    computed for a location, and "message" when one of those could only be keyed on the location's message."""
     row = dict(result)
     cid = str(row.get("check_id", ""))
     if not ID_RE.match(str(row.get("finding_id", ""))):
         row["finding_id"] = finding_id(cid, target)
     locations = [dict(loc) for loc in row.get("locations") or [] if isinstance(loc, dict)]
     missing = [i for i, loc in enumerate(locations) if not ID_RE.match(str(loc.get("finding_id", "")))]
+    derived = bool(missing)
     if missing:
-        ids = location_ids(cid, locations, _tokens_from_evidence(locations, row.get("evidence")))
+        tokens, matched = _tokens_from_evidence(locations, row.get("evidence"))
+        ids = location_ids(cid, locations, tokens)
         for i in missing:
             locations[i]["finding_id"] = ids[i]
+        if not all(matched[i] for i in missing):
+            derived = "message"
     if "locations" in row:
         row["locations"] = locations
-    return row, bool(missing)
+    return row, derived

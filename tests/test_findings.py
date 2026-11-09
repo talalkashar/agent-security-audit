@@ -6,11 +6,13 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
-from agent_security_audit import cli, diff, findings, lab, report
-from agent_security_audit.model import Result
+from agent_security_audit import cli, diff, findings, lab, mcp_server, report, runner
+from agent_security_audit.code_audit import project as code_project
+from agent_security_audit.model import UNLISTED, Result
 from tests.test_code_audit import STRIPE, audit_files
 
 TARGET = "http://127.0.0.1:8642"
@@ -165,10 +167,10 @@ class BucketTest(DiffCase):
         got, data, _ = self.buckets(old, new)
         self.assertEqual(got, {
             "fixed": [("NEXT-03", "fail", "pass")],
-            "not_proven": [("API-19", "fail", "missing"), ("API-20", "fail", "skip"),
-                           ("BROWSER-02", "fail", "error"), ("BROWSER-03", "fail", "manual")],
             "still_open": [("BROWSER-04", "fail", "fail"), ("BROWSER-05", "warn", "fail")],
             "regressed": [("BROWSER-06", "pass", "fail")],
+            "not_proven": [("API-19", "fail", "missing"), ("API-20", "fail", "skip"), ("API-21", "pass", "manual"),
+                           ("BROWSER-02", "fail", "error"), ("BROWSER-03", "fail", "manual")],
             "new": [("API-02", "missing", "fail"), ("API-24", "manual", "fail"), ("API-25", "skip", "warn")],
         })
         still = {e["check_id"]: e for e in data["buckets"]["still_open"]}
@@ -224,7 +226,9 @@ class HeaderAndTargetTest(DiffCase):
         self.assertEqual(code, 0, err)
         self.assertIn("the old report has no scope block", out)
         self.assertIn("finding ids in the old report were derived", out)
-        self.assertIn("FIXED: 1", out)
+        # The new run was a live scan: it never read a.ts, so the location is not proven fixed.
+        self.assertIn("NOT PROVEN: 1", out)
+        self.assertIn("did not read the source code", out)
 
     def test_different_targets_refused(self):
         old = report_json([Result("NEXT-03", "fail", "x")], target="https://a.example")
@@ -399,6 +403,112 @@ class LabDiffTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertGreater(data["counts"]["regressed"], 10)
         self.assertEqual(data["counts"]["fixed"], 0)
+
+
+def code_scope(mode="code", **flags):
+    return report.run_scope(interface="cli", mode=mode, flags=flags)
+
+
+class ReviewFindingsTest(DiffCase):
+    """Cases a review found where the diff claimed a fix it had not seen, or hid a lost pass."""
+
+    def test_unread_file_is_not_fixed(self):
+        line = f'export const key = "{STRIPE}";\n'
+        big = line + "// " + "x" * code_project.MAX_BYTES + "\n"
+        a = list(audit_files({"lib/pay.ts": line, "lib/big.ts": line, "lib/c.ts": line}).values())
+        b = audit_files({"lib/pay.ts": line, "lib/big.ts": big, "lib/c.ts": "export {};\n"})
+        self.assertEqual(b["INFRA-08"].status, "fail")
+        self.assertEqual(b["INFRA-08"].unread, ["lib/big.ts"])
+        _, data, _ = self.buckets(report_json(a, "/p", code_scope()), report_json(list(b.values()), "/p", code_scope()))
+        where = {k: sorted((e["where"], e["note"]) for e in v if e["check_id"] == "INFRA-08")
+                 for k, v in data["buckets"].items()}
+        self.assertEqual(where["fixed"], [("lib/c.ts:1", "no longer reported; the check still fails elsewhere")])
+        self.assertEqual(where["not_proven"], [("lib/big.ts:1", "the new run could not read this file")])
+
+    def test_file_cap_gap_is_not_fixed(self):
+        loc = [{"path": "a.ts", "line": 1, "message": "m"}, {"path": "b.ts", "line": 1, "message": "n"}]
+        old = report_json([Result("NEXT-01", "fail", "x", locations=loc)], "/p", code_scope())
+        new = report_json([Result("NEXT-01", "fail", "x", locations=loc[:1], unread=[UNLISTED])], "/p", code_scope())
+        got, _, _ = self.buckets(old, new)
+        self.assertEqual(got["not_proven"], [("NEXT-01", "fail", "fail")])
+        self.assertNotIn("fixed", got)
+
+    def test_old_report_past_the_evidence_list_is_compared_by_check(self):
+        lines = "".join(f'export const k{i} = "{STRIPE}";\n' for i in range(30))
+        res = list(audit_files({"lib/pay.ts": lines}).values())
+        self.assertEqual(len(res[0].locations), 30)
+        old = report_json(res, "/p", None)
+        del old["report_schema"]
+        for row in old["results"]:
+            for loc in row.get("locations", []):
+                loc.pop("finding_id")
+        got, data, code = self.buckets(old, report_json(res, "/p", code_scope()))
+        self.assertEqual((code, list(got)), (0, ["still_open"]))
+        self.assertIn("compared by check", data["buckets"]["still_open"][0]["note"])
+        self.assertTrue(any("cannot be matched" in w for w in data["warnings"]))
+
+    def test_lost_pass_is_not_proven(self):
+        for status in ("error", "manual", "skip"):
+            with self.subTest(status=status):
+                got, data, code = self.buckets(report_json([Result("API-01", "pass", "x")]),
+                                               report_json([Result("API-01", status, "x")]))
+                self.assertEqual((code, got), (0, {"not_proven": [("API-01", "pass", status)]}))
+                self.assertEqual(data["buckets"]["not_proven"][0]["note"], f"passed before, now {status}")
+
+    def test_area_and_stack_selection_is_recorded(self):
+        with mock.patch.object(runner, "run", return_value=(TARGET, [])):
+            _, out, err = call("scan", TARGET, "--authorized", "--area", "browser", "--stack", "supabase",
+                               "--format", "json", "--fail-on", "none", "--quiet")
+            res = mcp_server.call_tool({"name": "run_scan", "arguments": {
+                "target": TARGET, "authorized": True, "areas": ["browser"], "stacks": ["supabase"]}})
+        flags = json.loads(out)["scope"]["flags"]
+        self.assertEqual((flags["areas"], flags["stacks"]), (["browser"], ["supabase"]), err)
+        flags = res["structuredContent"]["scope"]["flags"]
+        self.assertEqual((flags["areas"], flags["stacks"]), (["browser"], ["supabase"]))
+        old = report_json([Result("NEXT-03", "fail", "x"), Result("BROWSER-02", "fail", "x")])
+        new = report_json([Result("BROWSER-02", "fail", "x")], scope_block=scope(areas=["browser"]))
+        got, data, _ = self.buckets(old, new)
+        self.assertEqual(got["not_compared"], [("NEXT-03", "fail", "missing")])
+        self.assertIn("areas selection differs: old -, new browser", data["warnings"])
+
+    def test_same_site_different_path_warns(self):
+        old = report_json([Result("NEXT-03", "fail", "x")], target="http://127.0.0.1:8761/staging-app")
+        new = report_json([Result("NEXT-03", "pass", "x")], target="http://127.0.0.1:8761/other-app")
+        _, data, _ = self.buckets(old, new)
+        self.assertTrue(any(w.startswith("same site, different paths") for w in data["warnings"]))
+        _, data, _ = self.buckets(old, report_json([], target="http://127.0.0.1:8761/staging-app/"))
+        self.assertEqual(data["warnings"], [])
+
+    def test_live_only_pass_does_not_fix_code_locations(self):
+        old = report_json([Result("NEXT-01", "fail", "x", locations=[{"path": "lib/a.ts", "line": 3, "message": "m"}])],
+                          scope_block=code_scope("scan+code"))
+        got, data, _ = self.buckets(old, report_json([Result("NEXT-01", "pass", "x")]))
+        self.assertEqual(got, {"not_proven": [("NEXT-01", "fail", "pass")]})
+        self.assertEqual(data["buckets"]["not_proven"][0]["note"], "the new run did not read the source code")
+        new = report_json([Result("NEXT-01", "pass", "x")], scope_block=code_scope("scan+code"))
+        got, _, _ = self.buckets(old, new)
+        self.assertEqual(got, {"fixed": [("NEXT-01", "fail", "pass")]})
+
+    def test_huge_strings_are_cut_before_work(self):
+        token = "a.ts:1: m: " + "x " * 2_500_000
+        row = {"check_id": "NEXT-01", "status": "fail", "evidence": [token],
+               "locations": [{"path": "a.ts", "line": 1, "message": "m"}] * diff.MAX_LOCATIONS}
+        doc = {"tool": "agent-security-audit", "target": "/p", "results": [row]}
+        start = time.monotonic()
+        code, _, err = self.diff(doc, doc)
+        self.assertEqual(code, 0, err)
+        self.assertLess(time.monotonic() - start, 10)
+        code, _, err = self.diff({**doc, "target": "/p" + "x" * diff.MAX_TARGET}, doc)
+        self.assertEqual(code, 2)
+        self.assertIn("over 4096 characters", err)
+
+    def test_jsonl_run_event_scope_is_cleaned(self):
+        evil = "\x1b[31m\x00x\u202e"
+        sc = {**report.run_scope(interface="cli", mode=evil, flags={"checks": [evil], evil: evil}, finished=evil),
+              "extra": {"k": evil}}
+        text = report.to_jsonl(TARGET, [Result("NEXT-03", "fail", "x")], sc)
+        for bad in ("\\u001b", "\\u0000", "\\u202e"):
+            self.assertNotIn(bad, text)
 
 
 if __name__ == "__main__":

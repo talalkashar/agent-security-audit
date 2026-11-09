@@ -4,8 +4,9 @@ Each finding (a result, or one source location of a code result) lands in one bu
   REGRESSED     passed in the old run, fails or warns now
   NEW           fails or warns now; before it was absent, manual, skip or error
   STILL OPEN    fails or warns in both runs
-  NOT PROVEN    failed or warned before; now error, manual, skip, or missing although the check was selected.
-                Never counted as fixed: a pass needs observed evidence.
+  NOT PROVEN    failed or warned before; now error, manual, skip, or missing although the check was selected, or
+                a location the new run could not read. Never counted as fixed: a pass needs observed evidence.
+                Also a pass that is now error, manual or skip: proof the new run lost.
   FIXED         failed or warned before, observed passing now
   NOT COMPARED  the check ran in only one of the two runs (for example it was not selected)
 
@@ -18,17 +19,20 @@ from __future__ import annotations
 import json
 import os
 import re
+from urllib.parse import urlsplit
 
 from . import __version__, catalog, findings, report
 from .code_audit import CHECKS as CODE_CHECKS
 from .code_audit.base import MAX_LOCATIONS as CODE_LOCATION_CAP
-from .model import STATUSES
+from .model import STATUSES, UNLISTED
 
 MAX_BYTES = 50 * 1024 * 1024
 MAX_RESULTS = 2000
 MAX_LOCATIONS = 200       # per result; the code audit keeps 50
 MAX_TOTAL_LOCATIONS = 20000
 MAX_SHOWN = 300           # characters of any one string from a report file
+MAX_TARGET = 4096         # a URL or a folder path; longer is not a report asa wrote
+MAX_UNREAD = 1000         # unread file names read from one result
 CHECK_ID = re.compile(r"^[A-Z][A-Z0-9]{0,15}-[0-9]{1,4}$")
 BAD = ("fail", "warn")
 SEVERITIES = ("critical", "high", "medium", "low")
@@ -37,7 +41,7 @@ BUCKETS = (
     ("regressed", "REGRESSED", "passed before, fails or warns now"),
     ("new", "NEW", "fails or warns now; not failing before"),
     ("still_open", "STILL OPEN", "fails or warns in both runs"),
-    ("not_proven", "NOT PROVEN", "failed before; the new run did not prove it fixed"),
+    ("not_proven", "NOT PROVEN", "the new run did not prove it fixed, or lost a pass"),
     ("fixed", "FIXED", "failed before, observed passing now"),
     ("not_compared", "NOT COMPARED", "ran in only one of the two runs"),
 )
@@ -51,7 +55,7 @@ class DiffError(ValueError):
 
 
 def _s(value, limit=MAX_SHOWN):
-    return report._plain(str(value), limit)
+    return report._plain(str(value)[:limit * 4], limit)  # cut first: cleaning a huge string is slow
 
 
 def load(path, label):
@@ -82,8 +86,8 @@ def _validate(data, where):
     if type(schema) is not int or schema not in (0, report.REPORT_SCHEMA) or "report_schema" in data and schema == 0:
         raise DiffError(f"{where} has report_schema {_s(schema, 20)}, which this asa ({__version__}) does not know; "
                         "update asa")
-    if not isinstance(data.get("target"), str):
-        raise DiffError(f"{where} has no target")
+    if not isinstance(data.get("target"), str) or len(data["target"]) > MAX_TARGET:
+        raise DiffError(f"{where} has no target, or one over {MAX_TARGET} characters")
     rows = data.get("results")
     if not isinstance(rows, list) or len(rows) > MAX_RESULTS:
         raise DiffError(f"{where} has no results list, or more than {MAX_RESULTS} results")
@@ -154,9 +158,30 @@ def _rows(data):
     out, derived = {}, False
     for row in data["results"]:
         row, d = findings.annotate(row, data["target"])
+        row["_by_message"] = d == "message"
+        unread = row.get("unread") if isinstance(row.get("unread"), list) else []
+        row["_unread"] = {findings.normalize_path(p[:MAX_TARGET]) for p in unread[:MAX_UNREAD] if isinstance(p, str)}
+        if len(unread) > MAX_UNREAD:
+            row["_unread"].add(UNLISTED)
         out[row["check_id"]] = row
-        derived = derived or d
+        derived = "message" if "message" in (derived, d) else derived or d
     return out, derived
+
+
+def _read_code(data):
+    """Whether the run read source code: its scope's mode, or, in a report without one, a folder target."""
+    mode = (data.get("scope") or {}).get("mode")
+    return mode in ("code", "scan+code") if mode else not findings.origin(data["target"])
+
+
+def _gone(fid, old, new, loc, new_data, fixed_note=""):
+    """The entry for an old location missing from a new result that passes or still fails: FIXED only when the new
+    run read the file it was in."""
+    if loc is not None and not new.get("locations") and not _read_code(new_data):
+        return _entry("not_proven", fid, old, new, loc, "the new run did not read the source code")
+    if loc is not None and (UNLISTED in new["_unread"] or findings.normalize_path(loc.get("path")) in new["_unread"]):
+        return _entry("not_proven", fid, old, new, loc, "the new run could not read this file")
+    return _entry("fixed", fid, old, new, loc, fixed_note)
 
 
 def _units(row):
@@ -208,9 +233,12 @@ def _compare_check(old, new, old_data, new_data):
         return [_entry("not_compared", side["finding_id"], old, new)]
     o, n = old["status"], new["status"]
     if o in BAD and n == "pass":
-        return [_entry("fixed", fid, old, new, loc) for fid, loc in _units(old)]
+        return [_gone(fid, old, new, loc, new_data) for fid, loc in _units(old)]
     if o in BAD and n not in BAD:
         return [_entry("not_proven", fid, old, new, loc, f"now {n}") for fid, loc in _units(old)]
+    if o == "pass" and n not in BAD:
+        return [] if n == "pass" else [_entry("not_proven", new["finding_id"], old, new, None,
+                                              f"passed before, now {n}")]
     if o == "pass" and n in BAD:
         return [_entry("regressed", fid, old, new, loc) for fid, loc in _units(new)]
     if n in BAD and o not in BAD:
@@ -218,10 +246,13 @@ def _compare_check(old, new, old_data, new_data):
     if o not in BAD:
         return []
     note = _change_note(old, new)
-    if bool(old.get("locations")) != bool(new.get("locations")):
-        # One run has source locations and the other does not (a scan with and without --code): compare the check.
+    if bool(old.get("locations")) != bool(new.get("locations")) or old["_by_message"] or new["_by_message"]:
+        # One run has source locations and the other does not (a scan with and without --code), or an old report's
+        # location ids could only be keyed on messages, so they cannot match the other run's: compare the check.
+        why = ("only one run has source locations" if bool(old.get("locations")) != bool(new.get("locations"))
+               else "location ids in an old report could only be derived from messages")
         return [_entry("still_open", new["finding_id"], old, new, None,
-                       "; ".join(filter(None, [note, "compared by check: only one run has source locations"])))]
+                       "; ".join(filter(None, [note, f"compared by check: {why}"])))]
     before, after = dict(_units(old)), dict(_units(new))
     capped = len(new.get("locations") or []) >= CODE_LOCATION_CAP
     out = [_entry("still_open", fid, old, new, loc, note) for fid, loc in after.items() if fid in before]
@@ -234,7 +265,7 @@ def _compare_check(old, new, old_data, new_data):
             out.append(_entry("not_proven", fid, old, new, loc,
                               f"the new run lists only its first {CODE_LOCATION_CAP} locations"))
         else:
-            out.append(_entry("fixed", fid, old, new, loc, "no longer reported; the check still fails elsewhere"))
+            out.append(_gone(fid, old, new, loc, new_data, "no longer reported; the check still fails elsewhere"))
     return out
 
 
@@ -248,6 +279,9 @@ def warnings(old, new, derived, targets_differ):
     if targets_differ:
         out.append(f"different targets: old {_s(old['target'], 200)}, new {_s(new['target'], 200)} "
                    "(--allow-different-target)")
+    elif _url_path(old["target"]) != _url_path(new["target"]):
+        out.append(f"same site, different paths: old {_s(old['target'], 200)}, new {_s(new['target'], 200)}; "
+                   "findings match on the site, so make sure both runs scanned the same app")
     for label, data in (("old", old), ("new", new)):
         if not data.get("scope"):
             out.append(f"the {label} report has no scope block (written by asa {_version(data)}): its flags are "
@@ -271,8 +305,18 @@ def warnings(old, new, derived, targets_differ):
     for label, d in (("old", derived[0]), ("new", derived[1])):
         if d:
             out.append(f"finding ids in the {label} report were derived from the fields present (it was written "
-                       "without them), so a code finding beyond the first 25 can match on its message only")
+                       "without them)" + ("; some code locations (past the 25 the report lists in its evidence) "
+                                          "cannot be matched, so their checks are compared as a whole"
+                                          if d == "message" else ""))
     return out
+
+
+def _url_path(target):
+    """The path and query of a URL target without a trailing slash, or "" for a folder target."""
+    if not findings.origin(target):
+        return ""
+    parts = urlsplit(str(target).strip())
+    return parts.path.rstrip("/") + (f"?{parts.query}" if parts.query else "")
 
 
 def compare(old, new, allow_different_target=False):
