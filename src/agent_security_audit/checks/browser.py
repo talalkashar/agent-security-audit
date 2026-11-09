@@ -10,10 +10,11 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
-from ..crawl import crawl, is_html
+from ..crawl import SKIP_LINK, crawl, is_html
 from ..model import Result, failed, passed, skipped, warned
 from ..scope import same_origin
 from . import auto, count
+from .ratelimit import login_endpoint
 
 ONE_YEAR = 31536000
 PROBE_ORIGIN = "https://asa-origin-probe.invalid"
@@ -121,37 +122,44 @@ def _any_host(source):
     return host == "*" or (host.startswith("*.") and "." not in host[2:])
 
 
-def _directive(policy, *names):
-    """The first of names the policy sets (CSP3 fallback order), or None when it sets none of them."""
-    return next((policy[n] for n in names if n in policy), None)
+def _sources(policy, *names):
+    """The first directive present among names (CSP fallback order), lowercased; None when none is set."""
+    for name in names:
+        if name in policy:
+            return [s.lower() for s in policy[name]]
+    return None
+
+
+def _allows_inline(sources):
+    # A nonce or hash in the list makes CSP3 browsers ignore 'unsafe-inline' (for elements and attributes alike).
+    return sources is None or ("'unsafe-inline'" in sources and not any(s.startswith(NONCE_OR_HASH) for s in sources))
 
 
 def _script_problems(policy):
-    """Problems with one policy's script directives, as a set of keys. CSP3 browsers judge <script> elements by
-    script-src-elem and inline event handlers by script-src-attr, each falling back to script-src, then default-src, so
-    a problem in either counts."""
+    """Problems with one policy's script directives, as a set of keys. <script> elements follow script-src-elem,
+    inline event handlers follow script-src-attr, each falling back to script-src and then default-src (CSP3)."""
+    elem = _sources(policy, "script-src-elem", "script-src", "default-src")
+    attr = _sources(policy, "script-src-attr", "script-src", "default-src")
+    script = _sources(policy, "script-src", "default-src")
     out = set()
-    elements = _directive(policy, "script-src-elem", "script-src", "default-src")
-    attrs = _directive(policy, "script-src-attr", "script-src", "default-src")
-    for kind, sources in (("elements", elements), ("handlers", attrs)):
-        if sources is None:  # nothing restricts this kind of script
-            out |= {"inline", "any-host"} if kind == "elements" else {"inline"}
-            continue
-        lowered = [s.lower() for s in sources]
-        has_nonce_or_hash = any(s.startswith(NONCE_OR_HASH) for s in lowered)
-        if "'unsafe-inline'" in lowered and not has_nonce_or_hash:
-            out.add("inline")
-        # 'strict-dynamic' with a nonce or hash makes CSP3 browsers ignore host and scheme sources.
-        if (kind == "elements" and any(_any_host(s) for s in lowered)
-                and not ("'strict-dynamic'" in lowered and has_nonce_or_hash)):
-            out.add("any-host")
-    if "'unsafe-eval'" in [s.lower() for s in _directive(policy, "script-src", "default-src") or []]:
+    if _allows_inline(elem):
+        out.add("inline")
+    if _allows_inline(attr):
+        out.add("inline-attr")
+    # 'strict-dynamic' with a nonce or hash makes CSP3 browsers ignore host and scheme sources.
+    if elem is None or (any(_any_host(s) for s in elem)
+                        and not ("'strict-dynamic'" in elem and any(s.startswith(NONCE_OR_HASH) for s in elem))):
+        out.add("any-host")
+    if script is None or "'unsafe-eval'" in script:
         out.add("eval")
     return out
 
 
+NONCE = re.compile(r"'nonce-([^']+)'", re.IGNORECASE)
+
+
 def _nonces(resp):
-    return {s for p in _merged_csp(resp) for v in p.values() for s in v if s.lower().startswith("'nonce-")}
+    return {n for p in _merged_csp(resp) for v in p.values() for s in v for n in NONCE.findall(s)}
 
 
 @auto("BROWSER-01")
@@ -162,10 +170,8 @@ def hsts(ctx):
 
 
 def _hsts(resp):
-    # RFC 6797 8.1: a browser processes only the first Strict-Transport-Security header.
-    lines = resp.get_all("strict-transport-security")
-    value = lines[0] if lines else None
-    ev = [f"strict-transport-security: {v}" for v in lines] or [_hdr(resp, "strict-transport-security")]
+    value = resp.get("strict-transport-security")
+    ev = [_hdr(resp, "strict-transport-security")]
     if not value:
         return failed("BROWSER-01", "No Strict-Transport-Security header, so a first visit can be downgraded to HTTP.", ev)
     max_age, subdomains, names = None, False, []
@@ -181,38 +187,41 @@ def _hsts(resp):
         elif k.strip().lower() == "includesubdomains":
             subdomains = True
     repeated = sorted({n for n in names if names.count(n) > 1})
-    if repeated:  # RFC 6797 6.1: each directive appears once; browsers ignore a header that breaks this
-        return failed("BROWSER-01", f"HSTS repeats the {', '.join(repeated)} directive, so browsers ignore the header.",
-                      ev)
+    if repeated:  # RFC 6797 section 6.1: each directive at most once; browsers ignore a header that breaks this
+        return failed("BROWSER-01", f"HSTS header repeats {', '.join(repeated)}, which makes it invalid, so browsers "
+                      "ignore it. Send each directive once.", ev)
     if max_age is None:
         return failed("BROWSER-01", "HSTS header has no valid max-age, so browsers ignore it.", ev)
     if max_age == 0:
         return failed("BROWSER-01", "HSTS max-age is 0, which turns HSTS off in browsers.", ev)
     if max_age < ONE_YEAR:
         return failed("BROWSER-01", f"HSTS max-age is {max_age}s; use at least {ONE_YEAR} (one year).", ev)
+    if len(resp.get_all("strict-transport-security")) > 1:  # Chromium joins repeats into one invalid value
+        return warned("BROWSER-01", "The response sends more than one Strict-Transport-Security header; RFC 6797 "
+                      "uses only the first, but Chromium joins them and then ignores HSTS. Send one header.", ev)
     if not subdomains:
         return warned("BROWSER-01", "HSTS has no includeSubDomains, so subdomains (and cookies scoped to the parent "
                       "domain) can still be reached over HTTP.", ev)
-    if len(lines) > 1:
-        return warned("BROWSER-01", f"{len(lines)} Strict-Transport-Security headers are sent; browsers use only the "
-                      "first. Send one.", ev)
     return passed("BROWSER-01", f"HSTS is on with max-age {max_age} and includeSubDomains.", ev)
 
 
 @auto("BROWSER-02")
 def csp(ctx):
     result = per_page(ctx, _csp)
+    if result.status not in ("pass", "warn"):
+        return result
+    # A nonce only works if it is new on every response. Fetch the home page once more (uncached) and compare.
     home = ctx.client.home()
-    nonces = _nonces(home)
-    if result.status in ("pass", "warn") and nonces:
-        # A nonce protects only if it changes on every response; one page load cannot show that, so load it again.
-        again = ctx.client.get(home.url)
-        repeated = sorted(nonces & _nonces(again))
-        if repeated:
-            return failed("BROWSER-02", f"The CSP nonce on {_page_path(home)} is the same on two loads, so an injected "
-                          "script can copy it and run. Generate a new nonce for every response.",
-                          [f"page: {_page_path(home)}", f"nonce repeated on a second load: {repeated[0][:40]}"]
-                          + _csp_ev(home))
+    first = _nonces(home)
+    if not first:
+        return result
+    again = ctx.client.get(home.url)
+    repeated = first & _nonces(again)
+    if again.status == home.status and repeated:
+        return failed("BROWSER-02", "CSP does not stop injected scripts: the script nonce is the same on two loads "
+                      "of the home page, so an attacker can copy it into an injected script. Generate a new random "
+                      "nonce for every response.",
+                      [*result.evidence, f"GET {_page_path(home)} twice: same nonce both times (value not shown)"])
     return result
 
 
@@ -225,16 +234,19 @@ def _csp(resp):
             return failed("BROWSER-02", "CSP is report-only, so it blocks nothing yet.",
                           ev + [f"content-security-policy-report-only: {ro}"])
         return failed("BROWSER-02", "No Content-Security-Policy (header or meta tag); injected scripts would run.", ev)
-    scripted = [p for p in policies if {"script-src-elem", "script-src", "default-src"} & set(p)]
+    scripted = [p for p in policies if {"script-src", "script-src-elem", "script-src-attr", "default-src"} & p.keys()]
     if not scripted:
-        return failed("BROWSER-02", "CSP does not stop injected scripts: no script-src, script-src-elem or default-src "
-                      "directive, so scripts are unrestricted.", ev)
+        return failed("BROWSER-02", "CSP does not stop injected scripts: no script-src or default-src directive, so "
+                      "scripts are unrestricted.", ev)
     # A script loads only if every policy allows it, so a problem counts only when every policy has it.
     common = set.intersection(*(_script_problems(p) for p in scripted))
     problems = []
     if "inline" in common:
-        problems.append("script-src (or script-src-elem/-attr) allows inline scripts: 'unsafe-inline' without a nonce "
-                        "or hash, or no directive covers them")
+        problems.append("the script policy for <script> elements (script-src-elem, else script-src) allows "
+                        "'unsafe-inline' without a nonce or hash, or is not restricted")
+    if "inline-attr" in common:
+        problems.append("the script policy for inline event handlers (script-src-attr, else script-src) allows "
+                        "'unsafe-inline' without a nonce or hash, or is not restricted")
     if "any-host" in common:
         problems.append("script-src (or script-src-elem) allows scripts from any host (*, a bare scheme such as "
                         "https: or data:, or a wildcard host)")
@@ -379,15 +391,15 @@ def cookies(ctx):
     if warns:
         return warned("BROWSER-06", "Cookies are mostly safe: " + "; ".join(warns) + ".", ev)
     if not sessions:
-        # The cookie this check is for is set at login; the anonymous pages showed none, so nothing is proven.
-        return Result("BROWSER-06", "manual", f"No cookie that looks like a session cookie was set on "
-                      f"{count(len(responses), 'crawled page')} ({count(len(raw), 'other cookie')} with safe flags). "
-                      "Log in with a test account and re-check the session cookie (see the proof steps).", ev)
-    return passed("BROWSER-06", f"{count(len(raw), 'cookie')} set on {count(len(responses), 'crawled page')}, "
-                  f"including {count(len(sessions), 'session-looking cookie')}: all have Secure"
-                  f"{'' if ctx.https else ' (not needed on HTTP)'} and SameSite, and no session-looking cookie lacks "
-                  "HttpOnly. Cookies are judged by name, so a session cookie with an unusual name is not recognised.",
-                  ev)
+        return Result("BROWSER-06", "manual", f"No session cookie was observed: {count(len(raw), 'cookie')} set on "
+                      f"{count(len(responses), 'crawled page')} {'has' if len(raw) == 1 else 'have'} safe flags, but "
+                      "none is named like a session cookie, and the session cookie (set at login) is the one this "
+                      "check is for. Log in with a test account and check its flags (see the proof steps).", ev)
+    return passed("BROWSER-06", f"{'The' if len(raw) == 1 else 'All'} {count(len(raw), 'cookie')} set on "
+                  f"{count(len(responses), 'crawled page')} {'has' if len(raw) == 1 else 'have'} safe flags, "
+                  f"including {count(len(sessions), 'session cookie')} ({', '.join(sessions[:3])}). Session cookies "
+                  "are recognised by name, so a session cookie with an unusual name is judged like any other "
+                  "cookie.", ev)
 
 
 def cors_origins(target):
@@ -406,64 +418,67 @@ def cors_origins(target):
     return out
 
 
-# CORS is usually set on API routes, not on the HTML home page, so API-looking same-origin URLs are probed as well.
-API_PATH = re.compile(r"(?i)(?:^|/)(?:api|graphql|trpc)(?:/|$)")
-MAX_CORS_PATHS = 3
+# CORS is usually set on API routes, not on the HTML home page, so API-looking same-origin URLs the crawl found
+# (links, form actions, the login endpoint, string literals in inline scripts) are probed too, up to MAX_CORS_APIS.
+API_PATH = re.compile(r"(?i)^/(?:[\w.-]+/)*(?:api|graphql|gql|trpc|rest)(?:/|$|\.)")
+API_LITERAL = re.compile(r"""["'`](/(?:api|graphql|gql|trpc|rest)(?:/[\w\-./]{0,120})?)["'`?]""", re.IGNORECASE)
+MAX_CORS_APIS = 3
 
 
-def _cors_paths(ctx):
-    """Same-origin API-looking paths to probe: --rate-limit-path, then links the crawl found (a browser could follow
-    them; links that look state-changing were never recorded)."""
-    found = [ctx.opt("rate_limit_path")] + list(crawl(ctx).links)
+def api_paths(ctx):
+    """Same-origin API-looking paths found by the crawl, at most MAX_CORS_APIS, in the order found."""
+    site = crawl(ctx)
+    found = [urlsplit(u).path for u in site.links] + [urlsplit(f.action).path for f in site.forms
+                                                       if same_origin(ctx.target, f.action)]
+    login = login_endpoint(ctx)
+    if login and not login.get("refused"):
+        found.append(urlsplit(login["path"]).path)
+    for _, text in site.inline:
+        found += API_LITERAL.findall(text[:200_000])
     out = []
-    for url in found:
-        if not url:
-            continue
-        try:
-            full = ctx.client.url(url)
-            if not same_origin(ctx.target, full):
-                continue
-            parts = urlsplit(full)
-        except ValueError:
-            continue
-        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        if API_PATH.search(parts.path) and path not in out:
+    for path in found:
+        if path and path not in out and API_PATH.match(path) and not SKIP_LINK.search(path):
             out.append(path)
-    return out[:MAX_CORS_PATHS]
+    return out[:MAX_CORS_APIS]
 
 
 @auto("BROWSER-07")
 def cors(ctx):
     findings, ev = [], []
-    paths = ["/"] + _cors_paths(ctx)
-    for path in paths:
+    apis = api_paths(ctx)
+    tested_apis = []
+    for path in ["/"] + apis:
+        answered = False
         for kind, origin in cors_origins(ctx.target):
             resp = ctx.client.get(path, headers={"Origin": origin})
+            answered = answered or resp.status not in (404, 405)
             acao = resp.get("access-control-allow-origin")
             acac = (resp.get("access-control-allow-credentials") or "").strip().lower() == "true"
-            ev.append(f"GET {path[:120]} Origin: {origin} ({kind}) -> access-control-allow-origin: "
+            ev.append(f"{path} with Origin: {origin} ({kind}) -> {resp.status}, access-control-allow-origin: "
                       f"{acao or '(not set)'}, allow-credentials: {'true' if acac else 'no'}")
             if acao and acao.strip().lower() == origin.lower():
-                findings.append((kind, f"{origin} on {path[:120]}", acac))
-    untrusted = [(o, c) for k, o, c in findings if k != "subdomain"]
-    subdomain = [o for k, o, c in findings if k == "subdomain" and c]
-    if any(c for _, c in untrusted):
-        bad = ", ".join(o for o, c in untrusted if c)
+                findings.append((kind, origin, acac, path))
+        if path != "/" and answered:
+            tested_apis.append(path)
+    untrusted = [(o, c, p) for k, o, c, p in findings if k != "subdomain"]
+    subdomain = [o for k, o, c, p in findings if k == "subdomain" and c]
+    if any(c for _, c, _ in untrusted):
+        bad = ", ".join(dict.fromkeys(f"{o} on {p}" for o, c, p in untrusted if c))
         return failed("BROWSER-07", f"The site echoes untrusted origins ({bad}) with credentials allowed, so other sites "
                       "can read logged-in responses.", ev)
     if untrusted:
-        return warned("BROWSER-07", "The site echoes untrusted origins without credentials; fine for public data only.",
-                      ev)
+        return warned("BROWSER-07", "The site echoes untrusted origins without credentials ("
+                      + ", ".join(dict.fromkeys(p for _, _, p in untrusted)) + "); fine for public data only.", ev)
     if subdomain:
         return warned("BROWSER-07", "The site lets any subdomain read logged-in responses (credentials allowed). That is "
                       "safe only if every subdomain is trusted: one with an XSS bug or a dangling DNS record can read "
                       "your users' data. Allow exact origins instead.", ev)
-    if len(paths) == 1:
-        return Result("BROWSER-07", "manual", "Only the home page was probed, and it does not let untrusted origins "
-                      "read it. No API route was found to probe; name one with --rate-limit-path, or send the same "
-                      "Origin probes to your API routes (see the proof steps).", ev)
-    return passed("BROWSER-07", f"Untrusted origins are not allowed to read responses on the {len(paths)} URLs probed "
-                  f"(the home page and {count(len(paths) - 1, 'API route')}).", ev)
+    if not tested_apis:
+        why = ("the API routes found answered 404 or 405" if apis else "the crawl found no API route")
+        return Result("BROWSER-07", "manual", f"The home page does not let untrusted origins read responses, but {why}, "
+                      "and CORS is usually set on API routes. Check the CORS settings of the API routes in code.", ev)
+    return passed("BROWSER-07", "Untrusted origins are not allowed to read responses on the "
+                  f"{count(1 + len(tested_apis), 'URL')} tested (/, {', '.join(tested_apis)}).", ev)
 
 
 @auto("BROWSER-08")

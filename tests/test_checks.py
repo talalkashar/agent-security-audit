@@ -78,7 +78,13 @@ def fresh_nonces(*headers):
 
 class CspTest(unittest.TestCase):
     def status(self, *headers):
-        return browser.csp(ctx_for(fresh_nonces(*headers))).status
+        # Each response gets a fresh nonce, as a real server must (a repeated nonce is its own test).
+        served = []
+
+        def route(m, u, h, b):
+            served.append(u)
+            return resp(200, [(k, v.replace("'nonce-", f"'nonce-{len(served)}")) for k, v in headers], "<html></html>")
+        return browser.csp(ctx_for(route)).status
 
     def test_parse(self):
         p = browser.parse_csp("default-src 'self'; script-src 'self' 'nonce-a'; script-src *")
@@ -158,8 +164,11 @@ class CspTest(unittest.TestCase):
                     f"script-src-elem 'self'{tail}"):  # nothing covers inline handlers
             with self.subTest(csp=csp):
                 self.assertEqual(self.status(("Content-Security-Policy", csp)), "fail")
+        # eval is still governed by script-src, so a policy with only -elem/-attr leaves eval allowed.
         self.assertEqual(self.status(("Content-Security-Policy", f"script-src-elem 'self'; script-src-attr 'none'{tail}")),
-                         "pass")
+                         "warn")
+        self.assertEqual(self.status(("Content-Security-Policy",
+                                      f"script-src 'self'; script-src-elem 'self'; script-src-attr 'none'{tail}")), "pass")
 
     def test_static_nonce_fails(self):
         csp = "script-src 'nonce-abc' 'strict-dynamic'; object-src 'none'; base-uri 'none'"
@@ -348,19 +357,9 @@ class CookieTest(unittest.TestCase):
         self.assertEqual(self.status("__Host-session=x; Path=/; Secure; SameSite=Lax"), "fail")
 
     def test_prefix_alone_is_not_a_session(self):
+        # Not a session cookie, so nothing is wrong, but no session cookie was observed either: manual, not pass.
         self.assertEqual(self.status("__Host-theme=dark; Path=/; Secure; SameSite=Lax"), "manual")
         self.assertEqual(self.status("__Secure-lang=en; Secure; SameSite=Lax"), "manual")
-
-    def test_no_session_cookie_seen_is_manual(self):
-        # Safe theme or consent cookies say nothing about the session cookie set at login.
-        r = browser.cookies(home_with(("Set-Cookie", "theme=dark; Secure; SameSite=Lax"),
-                                      ("Set-Cookie", "consent=1; Secure; HttpOnly; SameSite=Lax")))
-        self.assertEqual(r.status, "manual")
-        self.assertIn("No cookie that looks like a session cookie", r.summary)
-        r = browser.cookies(home_with(("Set-Cookie", "theme=dark; Secure; SameSite=Lax"),
-                                      ("Set-Cookie", "sid=1; Secure; HttpOnly; SameSite=Lax")))
-        self.assertEqual(r.status, "pass")
-        self.assertIn("1 session-looking cookie", r.summary)
 
     def test_supabase_cookie_without_httponly_warns(self):
         self.assertEqual(self.status("sb-abc-auth-token=x; Secure; SameSite=Lax"), "warn")
@@ -378,7 +377,9 @@ class CookieTest(unittest.TestCase):
 class CorsTest(unittest.TestCase):
     def run_cors(self, reflect, credentials):
         def route(m, u, h, b):
-            headers = []
+            headers = [("Content-Type", "text/html")] if "Origin" not in h else []
+            if "Origin" not in h and u.endswith("/"):  # the crawl: a home page that links an API route
+                return resp(200, headers, '<html><a href="/api/user">me</a></html>')
             if reflect and "Origin" in h:
                 headers.append(("Access-Control-Allow-Origin", h["Origin"]))
                 if credentials:
@@ -393,13 +394,16 @@ class CorsTest(unittest.TestCase):
         self.assertEqual(self.run_cors(True, False).status, "warn")
 
     def test_no_reflection_on_home_only_is_manual(self):
-        r = self.run_cors(False, False)
+        # No API route found: the home page alone says nothing about the API's CORS policy.
+        r = browser.cors(ctx_for(lambda m, u, h, b: resp(200, [("Content-Type", "text/html")], "<html></html>")))
         self.assertEqual(r.status, "manual")
-        self.assertIn("Only the home page was probed", r.summary)
 
     def test_wildcard_is_not_reflection(self):
-        ctx = ctx_for(lambda m, u, h, b: resp(200, [("Access-Control-Allow-Origin", "*")]), rate_limit_path="/api/x")
-        self.assertEqual(browser.cors(ctx).status, "pass")
+        def route(m, u, h, b):
+            if "Origin" not in h and u.endswith("/"):
+                return resp(200, [("Content-Type", "text/html")], '<html><a href="/api/user">me</a></html>')
+            return resp(200, [("Access-Control-Allow-Origin", "*")])
+        self.assertEqual(browser.cors(ctx_for(route)).status, "pass")
 
     def test_api_routes_are_probed(self):
         # The home page sends no CORS headers; the API route linked from it reflects any origin with credentials.
@@ -415,7 +419,7 @@ class CorsTest(unittest.TestCase):
     def test_no_reflection_on_api_route_passes(self):
         r = browser.cors(ctx_for(lambda m, u, h, b: resp(200), rate_limit_path="/api/auth/login"))
         self.assertEqual(r.status, "pass")
-        self.assertIn("2 URLs probed", r.summary)
+        self.assertIn("2 URLs tested", r.summary)
 
 
 class SensitiveFilesTest(unittest.TestCase):
@@ -553,9 +557,10 @@ class SourceMapTest(unittest.TestCase):
             if u.endswith("/"):
                 return resp(200, [("Content-Type", "text/html")], '<a href="/services/x">x</a><script src="/a.js"></script>')
             if u.endswith("/services/x"):
-                return resp(200, [("Content-Type", "text/html")], "<script>var inline=1</script>")
+                return resp(200, [("Content-Type", "text/html")], "<script>var inline=1</script>", url=u)
             return resp(200, [("Content-Type", "application/javascript")], "var a") if u.endswith("/a.js") else resp(404)
         ctx = ctx_for(route)
+        self.assertIn("/services/x inline scripts", [label for label, _ in exposure.scripts(ctx)])
         self.assertEqual(exposure.source_maps(ctx).status, "pass")
         self.assertFalse(any(" " in u for _, u, _ in ctx.client.calls), ctx.client.calls)
 

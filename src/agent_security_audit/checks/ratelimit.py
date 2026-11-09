@@ -15,6 +15,9 @@ FAKE_PASSWORD = "asa-not-a-real-password"
 DEFAULT_BODY = f'{{"email":"{FAKE_EMAIL}","password":"{FAKE_PASSWORD}"}}'
 MAX_ATTEMPTS = 60
 MIN_VERDICT = 10  # fewer attempts than this cannot show that no limit exists
+# The only method the probe sends. A login is a POST; repeating PUT, PATCH, DELETE or a custom verb could change or
+# delete data. The CLI and MCP layers import this to restrict their input.
+ALLOWED_METHODS = ("POST",)
 # Words that mean the server started refusing attempts. Underscores and hyphens count as spaces, so Firebase's
 # TOO_MANY_ATTEMPTS_TRY_LATER matches "too many".
 LIMIT_WORDS = ("too many", "rate limit", "try again later", "slow down", "locked", "lockout", "captcha",
@@ -27,9 +30,6 @@ USER_FIELD = re.compile(r"(?i)e-?mail|user|login|account|identifier")
 # 429 (handled on its own) and 423 Locked mean throttling; any other changed status (a 403, a 400, a 500 or 502) proves
 # nothing without limit or lockout wording. A 403 can be a WAF or CSRF refusal, and a 5xx is the server failing.
 THROTTLE_STATUSES = (423,)
-# The probe repeats one request up to MAX_ATTEMPTS times, so it may only use methods a login form sends. PUT, PATCH,
-# DELETE or a custom verb could change or delete data.
-SAFE_METHODS = ("POST", "GET")
 
 
 def _path(url):
@@ -38,20 +38,22 @@ def _path(url):
 
 
 def login_endpoint(ctx):
-    """{path, method, body, ctype, source} for the login endpoint: --rate-limit-path, else a same-origin POST login
-    form found by the crawl. None when there is neither. A named endpoint the probe must not repeat (a method other
-    than POST or GET, or a sign-up or reset path) comes back with "refused" set to the reason, and is never sent."""
+    """{path, method, body, ctype, source, detected, refused} for the login endpoint: --rate-limit-path, else a
+    same-origin POST login form found by the crawl. None when there is neither. `refused` names why a given path or
+    method must not be probed (a method other than POST, or a sign-up or reset path); it is None otherwise."""
     path = ctx.opt("rate_limit_path")
     if path:
         method = str(ctx.opt("rate_limit_method", "POST")).strip().upper()
-        refused = (f"--rate-limit-method {method[:20]} is not allowed; the probe sends only POST or GET, so repeated "
-                   "requests cannot change or delete data" if method not in SAFE_METHODS else
-                   "the named path looks like sign-up, invite or password reset, and repeating it could create accounts "
-                   "or send mail; name the login endpoint" if NOT_LOGIN_PATH.search(str(path)) else "")
-        return {"refused": refused,"path": path, "method": method,
-                "body": ctx.opt("rate_limit_body", DEFAULT_BODY) if method not in ("GET", "HEAD") else None,
+        refused = None
+        if method not in ALLOWED_METHODS:
+            refused = (f"method {method[:20]!r} is not allowed for the rate-limit probe (only "
+                       f"{', '.join(ALLOWED_METHODS)}), because repeated requests with it could change data")
+        elif NOT_LOGIN_PATH.search(_path(ctx.client.url(path))):
+            refused = (f"{_path(ctx.client.url(path))[:120]} looks like a sign-up, invite or reset endpoint, and "
+                       "repeated attempts there could create accounts or send mail")
+        return {"path": path, "method": method, "body": ctx.opt("rate_limit_body", DEFAULT_BODY),
                 "ctype": ctx.opt("rate_limit_content_type", "application/json"), "source": "--rate-limit-path",
-                "detected": False}
+                "detected": False, "refused": refused}
     for form in crawl(ctx).forms:
         where = _path(form.page) + " " + _path(form.action)
         if (form.method != "post" or sum(t == "password" for _, t in form.inputs) != 1
@@ -60,9 +62,9 @@ def login_endpoint(ctx):
             continue
         fields = [(name, FAKE_PASSWORD if kind == "password" else FAKE_EMAIL) for name, kind in form.inputs
                   if name and (kind in ("password", "email") or (kind == "text" and USER_FIELD.search(name)))]
-        return {"refused": "", "path": _path(form.action), "method": "POST", "body": urlencode(fields),
+        return {"path": _path(form.action), "method": "POST", "body": urlencode(fields),
                 "ctype": "application/x-www-form-urlencoded", "source": f"password form on {_path(form.page)}",
-                "detected": True}
+                "detected": True, "refused": None}
     return None
 
 
@@ -78,7 +80,8 @@ def login_rate_limit(ctx):
         return Result("API-01", "manual", "No login form found on the crawled pages. Name the login endpoint to prove "
                       "rate limiting: --rate-limit-path /api/auth/login (MCP: rate_limit_path).", [])
     if target["refused"]:
-        return Result("API-01", "error", f"Not run: {target['refused']}.", [])
+        return Result("API-01", "error", f"Not probed: {target['refused']}. Name the login endpoint with "
+                      "--rate-limit-path and leave --rate-limit-method at POST.", [f"source: {target['source']}"])
     method, path, body = target["method"], target["path"], target["body"]
     attempts = max(1, min(int(ctx.opt("rate_limit_attempts", 30)), MAX_ATTEMPTS))
     headers = {"Content-Type": target["ctype"]} if body is not None else {}
@@ -97,11 +100,6 @@ def login_rate_limit(ctx):
                               "endpoint with --rate-limit-path and --rate-limit-body.", [f"first response: {resp.status}",
                                                                                          source])
             base_status, base_words = resp.status, _limit_words(resp)
-        if resp.status == 429 and i == 1:
-            # Throttled before any login attempt: a limit the crawl itself tripped, or a site-wide one, looks the same.
-            return Result("API-01", "manual", f"{method} {path} answered 429 on the first attempt, so a login limit "
-                          "cannot be told apart from a limit the scan's earlier requests tripped. Re-run API-01 alone "
-                          "later (--check API-01).", [f"first response: 429", source])
         if resp.status == 429:
             retry = resp.get("retry-after")
             ev = [f"{method} {path}: {count(i - 1, 'attempt')} accepted, attempt {i} got 429",
