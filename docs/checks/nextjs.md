@@ -116,7 +116,7 @@ Keep `react`/`react-dom` on the matching patched line. Enable Dependabot or Reno
 1. In the repo, run `npm ls next react react-dom sharp` to read the resolved versions from the lockfile.
 2. Compare them with the advisory list (`gh api repos/vercel/next.js/security-advisories` or the GHSA page) and run `npm audit --omit=dev`.
 3. Pass: no open high or critical advisory affects the resolved versions, and `sharp` is >= 0.35.5. Fail: any high or critical advisory applies.
-HTTP alone cannot prove this: `X-Powered-By` (NEXT-03) shows the framework, not the version. `asa scan` reads the Next.js version string from the site's JavaScript and looks it up in OSV: that can fail the check or leave it `manual`, never pass it, because React, sharp and the server runtime are not visible from outside. Only the lockfile (`asa code`) can pass it.
+HTTP alone cannot prove this: `X-Powered-By` (NEXT-03) shows the framework, not the version. `asa scan` reads the Next.js version string from the site's JavaScript and looks it up in OSV: it fails the check when OSV lists any advisory for that version, whatever its severity (as `asa code` does for the lockfile), and otherwise leaves it `manual`, never `pass`, because React, sharp and the server runtime are not visible from outside. Only the lockfile (`asa code`) can pass it.
 
 ### Sources
 

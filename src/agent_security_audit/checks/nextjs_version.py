@@ -8,10 +8,12 @@ runtime. Only the code audit (lockfile) can pass NEXT-04.
 from __future__ import annotations
 
 import re
+import time
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from ..code_audit import deps
+from ..http import TIME_BUDGET_MESSAGE
 from ..model import Result, errored, failed, skipped
 from ..report import _plain
 from . import auto, count
@@ -19,7 +21,7 @@ from .exposure import scripts
 
 # A release or prerelease version, ASCII digits only ("15.5.28", "15.0.0-canary.12").
 VERSION = r"([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:-[0-9A-Za-z.]{1,40})?)"
-VERSION_ONLY = re.compile(rf"^{VERSION}$")
+VERSION_ONLY = re.compile(rf"^{VERSION}\Z")  # \Z: "$" would let a trailing newline through
 # Every pattern starts with a literal and has only bounded repeats, so a scan of the text is linear.
 # App Router (seen in built 15.5.28, 16.2.12, 16.4.2, 16.4.3 bundles): window.next={version:"16.4.2",appDir:!0}
 APP_ROUTER = re.compile(r'window\.next\s{0,4}=\s{0,4}\{\s{0,4}version\s{0,4}:\s{0,4}"' + VERSION + '"')
@@ -34,7 +36,7 @@ MAX_GETTERS = 3       # getter variables followed per script
 OSV_TIMEOUT = 10.0
 MAX_ADVISORIES = 200  # advisories read from one OSV answer
 SHOWN = 8             # advisory ids named in the summary
-ADVISORY_ID = re.compile(r"^[A-Za-z][A-Za-z0-9._:-]{2,63}$")
+ADVISORY_ID = re.compile(r"^[A-Za-z][A-Za-z0-9._:-]{2,63}\Z")
 NOT_SEEN = ("React, react-dom, sharp and the server runtime are not visible from the live site: run asa code on "
             "the source")
 
@@ -111,23 +113,27 @@ def nextjs_version(ctx):
                                       "with Next.js, run asa code on the source.")
         return _manual("The site uses Next.js, but its JavaScript names no version this check recognizes. Run asa "
                        "code on the source to check the Next.js, React and sharp versions.",
-                       [label for label, text in found if _has_marker(label, text)][:5])
+                       [_plain(label, 200) for label, text in found if _has_marker(label, text)][:5])
     if len(where) > 1:
         return _manual(f"{count(len(where), 'different Next.js version')} named in the site's JavaScript, so the one "
                        "running cannot be told apart. Run asa code on the source.",
-                       [f"{label}: next {v}" for v, label in sorted(where.items())][:10])
+                       [f"{_plain(label, 200)}: next {v}" for v, label in sorted(where.items())][:10])
     version, label = next(iter(where.items()))
     evidence = [f"{_plain(label, 200)}: version string next {version}"]
     if not ctx.opt("osv"):
         return _manual(f"Next.js {version} found in the site's JavaScript; advisory lookup is off (--no-osv, MCP "
                        f"no_osv). {NOT_SEEN}.", evidence)
+    # The lookup goes through urllib, not ctx.client, so it keeps to the scan's deadline itself.
+    deadline = getattr(ctx.client, "deadline", None)
+    if deadline is not None and time.monotonic() >= deadline:
+        return errored("NEXT-04", TIME_BUDGET_MESSAGE)
     lookup = ctx.opt("osv_lookup") or deps.query_osv_vulns
     hosts = getattr(ctx.client, "hosts", None)
     if hosts is not None:  # the report's record of hosts contacted
         hosts.add(urlsplit(deps.OSV_QUERY_URL).hostname)
     day = datetime.now(UTC).date().isoformat()
     try:
-        vulns = lookup("npm", "next", version, timeout=OSV_TIMEOUT)
+        vulns = lookup("npm", "next", version, timeout=OSV_TIMEOUT, deadline=deadline)
     except deps.OsvError as exc:
         return errored("NEXT-04", f"Could not query the OSV vulnerability database for next {version} "
                                   f"({_plain(str(exc), 160)}).")

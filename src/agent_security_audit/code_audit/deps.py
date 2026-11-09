@@ -7,6 +7,7 @@ import json
 import posixpath
 import re
 import ssl
+import time
 import tomllib
 import urllib.request
 
@@ -102,11 +103,19 @@ def _post(url, payload, timeout):
 
 def query_osv(packages, timeout=20.0):
     """{(ecosystem, name, version): [vuln ids]} for every package. Raises OsvError when OSV cannot be reached."""
+    context = ssl.create_default_context()
     found, packages = {}, sorted(packages)
     for i in range(0, len(packages), OSV_BATCH):
         chunk = packages[i:i + OSV_BATCH]
-        data = _post(OSV_URL, {"queries": [{"package": {"ecosystem": e, "name": n}, "version": v}
-                                           for e, n, v in chunk]}, timeout)
+        body = json.dumps({"queries": [{"package": {"ecosystem": e, "name": n}, "version": v}
+                                       for e, n, v in chunk]}).encode()
+        req = urllib.request.Request(OSV_URL, data=body, method="POST", headers={
+            "Content-Type": "application/json", "User-Agent": f"agent-security-audit/{__version__}"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
+                data = json.loads(resp.read(MAX_RESPONSE))
+        except (OSError, ValueError) as exc:
+            raise OsvError(f"{type(exc).__name__}: {exc}") from exc
         results = data.get("results") if isinstance(data, dict) else None
         if not isinstance(results, list) or len(results) != len(chunk):
             raise OsvError("unexpected response from OSV")
@@ -117,11 +126,17 @@ def query_osv(packages, timeout=20.0):
     return found
 
 
-def query_osv_vulns(ecosystem, name, version, timeout=20.0, max_pages=3):
+def query_osv_vulns(ecosystem, name, version, timeout=20.0, max_pages=3, deadline=None):
     """[advisory dict] that OSV lists for one package version, with affected ranges (the batch query gives ids
-    only). Reads at most max_pages pages. Raises OsvError when OSV cannot be reached or answers out of shape."""
+    only). Reads at most max_pages pages and starts none after deadline (a time.monotonic() value). Raises OsvError
+    when OSV cannot be reached, answers out of shape or the deadline passes."""
     vulns, token = [], None
     for _ in range(max_pages):
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise OsvError("time budget for the scan used up")
+            timeout = min(timeout, left)
         payload = {"package": {"ecosystem": ecosystem, "name": name}, "version": version}
         if token:
             payload["page_token"] = token

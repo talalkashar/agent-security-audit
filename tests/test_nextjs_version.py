@@ -9,7 +9,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from agent_security_audit import cli, code_audit, runner
+from agent_security_audit import catalog, cli, code_audit, runner
 from agent_security_audit.checks import Context, nextjs_version
 from agent_security_audit.code_audit import deps
 from agent_security_audit.model import Result
@@ -28,12 +28,13 @@ OTHER = {"id": "CVE-2024-0001", "summary": "Cache poisoning",
 
 
 class Hosts:
-    def __init__(self):
+    def __init__(self, deadline=None):
         self.hosts = set()
+        self.deadline = deadline
 
 
-def run_check(found, osv=True, lookup=None, cut=None):
-    ctx = Context("https://example.test", Hosts(), {"osv": osv, "osv_lookup": lookup})
+def run_check(found, osv=True, lookup=None, cut=None, deadline=None):
+    ctx = Context("https://example.test", Hosts(deadline), {"osv": osv, "osv_lookup": lookup})
     ctx.cache["scripts"] = found
     if cut:
         ctx.cache["scripts_cut"] = cut
@@ -43,8 +44,9 @@ def run_check(found, osv=True, lookup=None, cut=None):
 def fake(answer):
     calls = []
 
-    def lookup(ecosystem, name, version, timeout):
+    def lookup(ecosystem, name, version, timeout, deadline=None):
         calls.append((ecosystem, name, version))
+        lookup.deadline = deadline
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -154,6 +156,45 @@ class StatusTest(unittest.TestCase):
         self.assertNotIn("\n", line)
         self.assertLessEqual(len(line), 210)
 
+    def test_deadline_passed_errors_without_lookup(self):
+        lookup = fake([ADVISORY])
+        r, ctx = run_check([("/a.js", APP)], lookup=lookup, deadline=time.monotonic() - 1)
+        self.assertEqual(r.status, "error")
+        self.assertIn("time budget", r.summary)
+        self.assertEqual(lookup.calls, [])
+        self.assertEqual(ctx.client.hosts, set())
+
+    def test_deadline_handed_to_lookup(self):
+        lookup, deadline = fake([]), time.monotonic() + 60
+        run_check([("/a.js", APP)], lookup=lookup, deadline=deadline)
+        self.assertEqual(lookup.deadline, deadline)
+
+    def test_trailing_newline_in_id_or_fix_rejected(self):
+        vuln = {"id": "GHSA-aaaa-bbbb-cccc\n", "affected": ADVISORY["affected"]}
+        r, _ = run_check([("/a.js", APP)], lookup=fake([vuln]))
+        self.assertEqual(r.status, "error", r.summary)
+        vuln = {"id": "GHSA-aaaa-bbbb-cccc", "affected": [{"package": {"ecosystem": "npm", "name": "next"},
+                "ranges": [{"events": [{"introduced": "0"}, {"fixed": "14.2.25\n"}]}]}]}
+        r, _ = run_check([("/a.js", APP)], lookup=fake([vuln]))
+        self.assertEqual(r.status, "fail")
+        self.assertNotIn("\n", r.summary)
+        self.assertIn("no fix on the 14.x line", r.summary)
+
+    def test_labels_cleaned_in_every_branch(self):
+        bad = "/_next/static/\x1b[31mx\r\ny.js"
+        for found in ([(bad, APP), ("/b.js", PAGES)], [(bad, "var a=1")], [(bad, APP)]):
+            with self.subTest(found=len(found)):
+                r, _ = run_check(found, osv=False)
+                self.assertTrue(r.evidence)
+                for line in r.evidence:
+                    self.assertNotIn("\x1b", line)
+                    self.assertNotIn("\n", line)
+
+    def test_proof_text_states_the_live_rule(self):
+        # The live check fails on any OSV advisory, so the proof text must not imply a high/critical cut-off for it.
+        proof = next(c for c in catalog.load() if c.id == "NEXT-04").proof
+        self.assertIn("any advisory for that version, whatever its severity", proof)
+
     def test_never_pass(self):
         for answer in ([], [ADVISORY], deps.OsvError("x"), [{"id": "x"}]):
             for found in ([("/a.js", APP)], [("/a.js", APP), ("/b.js", PAGES)], [], [("/_next/x.js", "")]):
@@ -188,6 +229,23 @@ class OsvClientTest(unittest.TestCase):
                 deps.query_osv_vulns("npm", "next", "14.2.3")
         with self.answer(*[b'{"vulns": [], "next_page_token": "t"}'] * 3), self.assertRaises(deps.OsvError):
             deps.query_osv_vulns("npm", "next", "14.2.3")
+
+    def test_deadline(self):
+        # Past the deadline no request is sent; before it, each request's timeout is capped to the time left.
+        with self.answer() as urlopen, self.assertRaises(deps.OsvError):
+            deps.query_osv_vulns("npm", "next", "14.2.3", timeout=10, deadline=time.monotonic() - 1)
+        self.assertEqual(urlopen.call_count, 0)
+        with self.answer(b"{}") as urlopen:
+            deps.query_osv_vulns("npm", "next", "14.2.3", timeout=10, deadline=time.monotonic() + 2)
+        self.assertLessEqual(urlopen.call_args.kwargs["timeout"], 2)
+
+    def test_deadline_stops_paging(self):
+        clock = iter([0.0, 5.0])
+        with self.answer(b'{"vulns": [], "next_page_token": "t"}', b"{}") as urlopen, \
+                mock.patch.object(deps.time, "monotonic", side_effect=lambda: next(clock)), \
+                self.assertRaises(deps.OsvError):
+            deps.query_osv_vulns("npm", "next", "14.2.3", deadline=1.0)
+        self.assertEqual(urlopen.call_count, 1)
 
 
 class Bundle(BaseHTTPRequestHandler):
