@@ -51,10 +51,10 @@ jobs:
           persist-credentials: false
       # github/codeql-action v4.39.3 (v3 is deprecated; v4 is the current major).
       # Resolved with: git ls-remote https://github.com/github/codeql-action 'refs/tags/v4.39.3^{}'
-      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: python
           build-mode: none
-      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:python
