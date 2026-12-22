@@ -13,12 +13,21 @@ uv run --no-project --with . asa code tests/fixtures/code_vuln \
   --check NEXT-02 --no-osv --out demo.html
 ```
 
+The terminal prints `asa: wrote demo.html (1 fail, 0 warn, 0 error, 0 pass)`. Open `demo.html` and look for `next.config.js:2`. The sample enables production browser source maps.
+
 <picture>
   <source media="(max-width: 640px)" srcset="docs/assets/source-finding-mobile.png">
   <img src="docs/assets/source-finding.png" alt="NEXT-02 failed. The evidence points to productionBrowserSourceMaps set to true in next.config.js on line 2. The fix is to unset it or set it to false." width="760">
 </picture>
 
-Open `demo.html` to see the finding at `next.config.js:2`. The audit reads the sample locally and needs no server or account. Run the last command against `tests/fixtures/code_fixed` to see the check pass. [Recheck the fix, save a report, or get build rules for your stack](examples/README.md).
+Run the same check on the corrected sample. A second report keeps the first finding available for comparison.
+
+```sh
+uv run --no-project --with . asa code tests/fixtures/code_fixed \
+  --check NEXT-02 --no-osv --out fixed.html
+```
+
+Expect `0 fail, 0 warn, 0 error, 1 pass`. Both checks read local files and need no running app or account. [More examples](examples/README.md).
 
 ## Install
 
